@@ -12,7 +12,7 @@ import { createServer } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { writeFileSync, readFileSync } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
-import { startSession, hasSession, session, screenFor, probe, runDownload, progressText as flowProgress } from './flow.mjs';
+import { startSession, hasSession, session, screenFor, probe, runDownload, progressText as flowProgress, BACK } from './flow.mjs';
 import { statSync, createReadStream, mkdirSync, readdirSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
