@@ -1080,7 +1080,8 @@ function clockIn(ms) {
     timeZone: 'Africa/Cairo',
     hour: '2-digit',
     minute: '2-digit',
-    hour12: false,
+    second: '2-digit',
+    hourCycle: 'h23',
   }).format(new Date(ms));
 }
 
