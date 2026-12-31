@@ -14,16 +14,22 @@ import { fileURLToPath } from 'node:url';
 
 // mp4decrypt (Bento4 1.6.0, Linux x86-64) is vendored in this repository
 // as base64 text under tools/, so no run ever downloads it. It is decoded
-// once per run into the temp directory under the name N_m3u8DL-RE looks
-// for; the bytes are a Linux ELF, not a Windows binary.
+// once per run into the temp directory. On Linux N_m3u8DL-RE only accepts
+// the name mp4decrypt with no .exe suffix: passing mp4decrypt.exe makes it
+// report "mp4decrypt not found" even when the file exists, verified
+// against the 20260628 build. Both names are written; the plain name is
+// the one handed over.
 let mp4decryptPath = null;
 function ensureMp4decrypt() {
   if (mp4decryptPath && existsSync(mp4decryptPath)) return mp4decryptPath;
   const here = dirname(fileURLToPath(import.meta.url));
   const encoded = readFileSync(join(here, '..', 'tools', 'mp4decrypt.exe.b64'), 'utf8');
-  const target = join(tmpdir(), 'mp4decrypt.exe');
-  writeFileSync(target, Buffer.from(encoded, 'base64'));
+  const bytes = Buffer.from(encoded, 'base64');
+  const target = join(tmpdir(), 'mp4decrypt');
+  writeFileSync(target, bytes);
   chmodSync(target, 0o755);
+  writeFileSync(join(tmpdir(), 'mp4decrypt.exe'), bytes);
+  chmodSync(join(tmpdir(), 'mp4decrypt.exe'), 0o755);
   mp4decryptPath = target;
   return target;
 }
@@ -310,8 +316,12 @@ export function buildArgs(s) {
 export function runDownload(s, workdir, onProgress) {
   mkdirSync(workdir, { recursive: true });
   const { args } = buildArgs(s);
+  // The 20260628 build checks for mp4decrypt on PATH (or beside itself)
+  // before honouring --decryption-binary-path, so the temp directory
+  // holding the vendored copy goes on the child's PATH.
+  const env = { ...process.env, PATH: `${tmpdir()}:${process.env.PATH || ''}` };
   return new Promise((resolve) => {
-    const child = spawn('N_m3u8DL-RE', args, { cwd: workdir, env: { ...process.env } });
+    const child = spawn('N_m3u8DL-RE', args, { cwd: workdir, env });
     let tail = '';
     child.stdout.on('data', (chunk) => {
       const text = chunk.toString();
