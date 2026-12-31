@@ -16,6 +16,11 @@ import { startSession, hasSession, session, screenFor, probe, runDownload, progr
 import { statSync, createReadStream, mkdirSync, readdirSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { ensureMp4decrypt } from './mp4decrypt.mjs';
+
+// Decode the vendored mp4decrypt and put it on PATH before anything can
+// download, so N_m3u8DL-RE finds it under its plain Linux name.
+try { ensureMp4decrypt(); } catch (error) { console.error('mp4decrypt setup failed:', error.message); }
 
 const PORT = Number(process.env.PORT || 8080);
 const RELAY_KEY = process.env.RELAY_KEY || '';
