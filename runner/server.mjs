@@ -301,9 +301,23 @@ async function runTheDownload(s) {
     sessions_delete(s.chatId);
     return;
   }
+  if (result.file.size > 2000 * 1024 * 1024) {
+    await tg('editMessageText', {
+      chat_id: s.chatId, message_id: s.messageId,
+      text: `Downloaded ${formatBytes(result.file.size)}, which is over Telegram's 2000 MB limit for the local server. Pick a lower quality.`,
+    });
+    sessions_delete(s.chatId);
+    return;
+  }
+
   await tg('editMessageText', { chat_id: s.chatId, message_id: s.messageId, text: flowProgress('Uploading', 0) });
   lastEdit = 0;
-  const uploaded = await uploadVideo(s.chatId, result.file.path, (sent, total) => paint('Uploading', (sent / total) * 100));
+  let uploaded = null;
+  try {
+    uploaded = await uploadVideo(s.chatId, result.file.path, (sent, total) => paint('Uploading', (sent / total) * 100));
+  } catch (error) {
+    uploaded = { ok: false, description: String(error.message || error) };
+  }
   if (uploaded && uploaded.ok) {
     await tg('editMessageText', {
       chat_id: s.chatId, message_id: s.messageId,
@@ -312,7 +326,7 @@ async function runTheDownload(s) {
   } else {
     await tg('editMessageText', {
       chat_id: s.chatId, message_id: s.messageId,
-      text: `Upload failed.\n---\n${(uploaded && uploaded.description) || 'unknown error'}`.slice(0, 400),
+      text: `Upload failed after ${formatBytes(result.file.size)}.\n---\n${(uploaded && uploaded.description) || 'unknown error'}`.slice(0, 400),
     });
   }
   sessions_delete(s.chatId);
