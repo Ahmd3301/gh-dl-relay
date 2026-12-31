@@ -158,6 +158,10 @@ async function runTestFile(chatId, sizeMb) {
   });
 }
 
+// The failure detail outlives the flow session: pressing Details happens
+// after the session is cleared, and the button must never be silent.
+const lastDetails = new Map();
+
 async function editScreen(chatId, query, text, keyboard) {
   const messageId = query.message ? query.message.message_id : null;
   if (!messageId) return say(chatId, text, keyboard ? { reply_markup: keyboard } : {});
@@ -211,10 +215,6 @@ async function handleFlowCallback(chatId, query, data) {
   s.messageId = query.message ? query.message.message_id : s.messageId;
   s.chatId = chatId;
 
-  if (data === 'err') {
-    await tg('sendMessage', { chat_id: chatId, text: `Detail:\n${s.lastDetail || 'nothing recorded'}` });
-    return true;
-  }
   if (data === 'del') {
     sessions_delete(chatId);
     await editScreen(chatId, query, 'Deleted.');
@@ -371,6 +371,7 @@ async function runTheDownload(s) {
   };
   const result = await runDownload(s, workdir, (pct) => paint('Downloading', pct));
   s.lastDetail = detailLines(result.tail);
+  lastDetails.set(String(s.chatId), s.lastDetail);
   if (!result.file) {
     await tg('editMessageText', {
       chat_id: s.chatId, message_id: s.messageId,
@@ -417,6 +418,15 @@ async function handleCallback(query) {
   const config = await botConfig();
   if (config.owner_chat_id && String(chatId) !== String(config.owner_chat_id)) return;
   const data = query.data || '';
+  if (data === 'err') {
+    const detail = lastDetails.get(String(chatId));
+    await tg('answerCallbackQuery', { callback_query_id: query.id });
+    await tg('sendMessage', {
+      chat_id: chatId,
+      text: detail ? `Detail:\n${detail}` : 'No detail was captured for that failure.',
+    });
+    return;
+  }
   if (await handleFlowCallback(chatId, query, data)) {
     await tg('answerCallbackQuery', { callback_query_id: query.id });
     return;
