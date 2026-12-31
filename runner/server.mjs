@@ -12,7 +12,7 @@ import { createServer } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { writeFileSync, readFileSync } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
-import { startSession, hasSession, session, screenFor, probe, runDownload, progressText as flowProgress, BACK } from './flow.mjs';
+import { startSession, hasSession, session, screenFor, probe, runDownload, progressText as flowProgress, BACK, parseLine, keyFault, markDone, advance, allSessions } from './flow.mjs';
 import { statSync, createReadStream, mkdirSync, readdirSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -161,6 +161,9 @@ async function runTestFile(chatId, sizeMb) {
 // The failure detail outlives the flow session: pressing Details happens
 // after the session is cleared, and the button must never be silent.
 const lastDetails = new Map();
+// The last upload this run sent, for the state endpoint below: it carries what
+// Telegram recorded for the video, which is how the length is checked.
+let lastUpload = null;
 
 async function editScreen(chatId, query, text, keyboard) {
   const messageId = query.message ? query.message.message_id : null;
@@ -241,9 +244,21 @@ async function handleFlowCallback(chatId, query, data) {
   }
   if (data.startsWith('skip:')) {
     const which = data.split(':')[1];
-    if (which === 'ua') { s.userAgent = ''; s.step = 'referer'; await showStep(s, true); return true; }
-    if (which === 'referer') { s.referer = ''; s.step = 'key'; await showStep(s, true); return true; }
-    if (which === 'key') { s.key = ''; s.step = 'quality'; await loadStreams(s, query); return true; }
+    if (which === 'ua') {
+      s.userAgent = '';
+      markDone(s, 'ua');
+      if (advance(s, 'ua') === 'quality') { await loadStreams(s, query, true); return true; }
+      await showStep(s, true);
+      return true;
+    }
+    if (which === 'referer') {
+      s.referer = '';
+      markDone(s, 'referer');
+      if (advance(s, 'referer') === 'quality') { await loadStreams(s, query, true); return true; }
+      await showStep(s, true);
+      return true;
+    }
+    if (which === 'key') { s.key = ''; markDone(s, 'key'); s.step = 'quality'; await loadStreams(s, query); return true; }
     if (which === 'subs') { s.selectedSubs = null; s.step = 'confirm'; }
     await paintScreen(s);
     return true;
@@ -291,28 +306,22 @@ function sessions_delete(chatId) {
   for (const key of Object.keys(s)) delete s[key];
 }
 
-const KEY_FORMAT = /^[0-9a-fA-F]{32}:[0-9a-fA-F]{32}$/;
-
 // The key is the one answer with a shape worth checking before it is used, so
 // the person is told plainly whether it was accepted or what is wrong with it.
 async function takeKey(s, text) {
   const value = text.trim();
-  if (!KEY_FORMAT.test(value)) {
-    const parts = value.split(':');
-    const what = parts.length !== 2
-      ? `It has ${parts.length === 1 ? 'no colon' : parts.length + ' parts'} where there should be one colon.`
-      : /[^0-9a-fA-F]/.test(parts[0] + parts[1])
-        ? 'It contains characters that are not hex (0-9 and a-f).'
-        : `It has ${parts[0].length} characters before the colon and ${parts[1].length} after; both halves must be 32.`;
+  const fault = keyFault(value);
+  if (fault) {
     const sent = await tg('sendMessage', {
       chat_id: s.chatId,
-      text: `That key is not in the right form. ${what}\nA valid key is 32 hex characters, a colon, then 32 hex characters.\nSend it again, or press Skip.`,
+      text: `That key is not in the right form. ${fault}\nA valid key is 32 hex characters, a colon, then 32 hex characters.\nSend it again, or press Skip.`,
       reply_markup: { inline_keyboard: [[{ text: 'Skip', callback_data: 'skip:key' }], [{ text: BACK, callback_data: 'nav:back' }]] },
     });
     if (sent && sent.result) s.messageId = sent.result.message_id;
     return;
   }
   s.key = value;
+  markDone(s, 'key');
   s.step = 'quality';
   await loadStreams(s, null, true);
 }
@@ -395,11 +404,19 @@ async function runTheDownload(s) {
   lastEdit = 0;
   let uploaded = null;
   const thumb = await makeThumbnail(result.file.path);
+  const media = await probeMedia(result.file.path);
+  lastUpload = { size: result.file.size, media, at: new Date().toISOString() };
   try {
-    uploaded = await uploadVideo(s.chatId, result.file.path, (sent, total) => paint('Uploading', (sent / total) * 100), thumb);
+    uploaded = await uploadVideo(s.chatId, result.file.path, (sent, total) => paint('Uploading', (sent / total) * 100), thumb, media);
   } catch (error) {
     uploaded = { ok: false, description: String(error.message || error) };
   }
+  lastUpload.ok = Boolean(uploaded && uploaded.ok);
+  lastUpload.description = (uploaded && uploaded.description) || null;
+  lastUpload.messageId = uploaded && uploaded.result ? uploaded.result.message_id : null;
+  lastUpload.sentVideo = uploaded && uploaded.result && uploaded.result.video
+    ? { duration: uploaded.result.video.duration, width: uploaded.result.video.width, height: uploaded.result.video.height, fileSize: uploaded.result.video.file_size }
+    : null;
   if (uploaded && uploaded.ok) {
     // The video replaces the progress message: no leftover "Uploading" line
     // behind it.
@@ -446,6 +463,50 @@ async function handleCallback(query) {
   return undefined;
 }
 
+// One line can carry the whole setup: URL - UserAgent - Referer - Key:KID.
+// What the line carries is taken as it is; the questions only continue from
+// the first part the line left open, and a part that is malformed is named
+// instead of being used.
+async function startFromLine(chatId, line) {
+  if (line.count > 4) {
+    return say(chatId, 'That line has more than four parts. The shape is:\nURL - UserAgent - Referer - Key:KID\nLeave a part empty, or write skip, to skip it.');
+  }
+  const fresh = startSession(chatId, line.url);
+  fresh.chatId = chatId;
+  if (line.userAgent !== undefined) {
+    fresh.userAgent = line.userAgent;
+    markDone(fresh, 'ua');
+  }
+  // A Referer is a header that has to be an address, so a stray word in that
+  // slot is named rather than sent as a header.
+  if (line.referer && !/^https?:\/\/\S+$/i.test(line.referer)) {
+    fresh.step = 'referer';
+    return say(chatId, `The Referer part is not an address: ${line.referer}\nIt should start with http:// or https://.\nSend the Referer, or press Skip.`, {
+      reply_markup: { inline_keyboard: [[{ text: 'Skip', callback_data: 'skip:referer' }]] },
+    });
+  }
+  if (line.referer !== undefined) {
+    fresh.referer = line.referer;
+    markDone(fresh, 'referer');
+  }
+  const fault = line.key ? keyFault(line.key) : null;
+  if (fault) {
+    fresh.step = 'key';
+    return say(chatId, `The key in that line is not in the right form. ${fault}\nA valid key is 32 hex characters, a colon, then 32 hex characters.\nSend the key again, or press Skip.`, {
+      reply_markup: { inline_keyboard: [[{ text: 'Skip', callback_data: 'skip:key' }]] },
+    });
+  }
+  if (line.key !== undefined) {
+    fresh.key = line.key;
+    markDone(fresh, 'key');
+  }
+  if (advance(fresh) === 'quality') {
+    await loadStreams(fresh, null, true);
+    return undefined;
+  }
+  return showStep(fresh, true);
+}
+
 async function handleMessage(message) {
   const chatId = message.chat.id;
   const text = (message.text || '').trim();
@@ -457,6 +518,11 @@ async function handleMessage(message) {
   // that includes a value that looks like a URL: the Referer is usually one.
   // A new flow only starts when no step is waiting.
   const active = session(chatId);
+  // A whole setup on one line (URL - UserAgent - Referer - Key:KID) is taken
+  // as it comes: it starts a fresh flow and only the parts that are missing
+  // are asked for.
+  const line = parseLine(text);
+  if (line) { await startFromLine(chatId, line); return; }
   const looksLikeLink = DOWNLOAD_RE.test(text);
   // A URL is the Referer's own answer, because the Referer usually is one.
   // At any other step a URL is a new link: it starts a fresh flow and a fresh
@@ -464,8 +530,20 @@ async function handleMessage(message) {
   const takesAsAnswer = active.step && !text.startsWith('/') && (!looksLikeLink || active.step === 'referer');
   if (takesAsAnswer) {
     active.messageId = active.messageId || null;
-    if (active.step === 'ua') { active.userAgent = text; active.step = 'referer'; await showStep(active, true); return; }
-    if (active.step === 'referer') { active.referer = text; active.step = 'key'; await showStep(active, true); return; }
+    if (active.step === 'ua') {
+      active.userAgent = text;
+      markDone(active, 'ua');
+      if (advance(active, 'ua') === 'quality') { await loadStreams(active, null, true); return; }
+      await showStep(active, true);
+      return;
+    }
+    if (active.step === 'referer') {
+      active.referer = text;
+      markDone(active, 'referer');
+      if (advance(active, 'referer') === 'quality') { await loadStreams(active, null, true); return; }
+      await showStep(active, true);
+      return;
+    }
     if (active.step === 'key') { await takeKey(active, text); return; }
     await paintScreen(active);
     return;
@@ -770,6 +848,36 @@ function newestFile(dir) {
   }
 }
 
+function probeMedia(filePath) {
+  return new Promise((resolve) => {
+    const child = spawn('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height:format=duration', '-of', 'json', filePath]);
+    let out = '';
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      resolve(null);
+    }, 15000);
+    child.stdout.on('data', (chunk) => { out += chunk.toString(); });
+    child.on('close', () => {
+      clearTimeout(timer);
+      try {
+        const data = JSON.parse(out);
+        const stream = (data.streams || [])[0] || {};
+        const duration = Number(data.format && data.format.duration);
+        const width = Number(stream.width);
+        const height = Number(stream.height);
+        if (!duration || !width || !height) return resolve(null);
+        return resolve({ duration: Math.max(1, Math.round(duration)), width, height });
+      } catch {
+        return resolve(null);
+      }
+    });
+    child.on('error', () => {
+      clearTimeout(timer);
+      resolve(null);
+    });
+  });
+}
+
 function makeThumbnail(filePath) {
   const thumb = `${filePath}.thumb.jpg`;
   return new Promise((resolve) => {
@@ -793,14 +901,22 @@ function makeThumbnail(filePath) {
   });
 }
 
-async function uploadVideo(chatId, filePath, onProgress, thumbPath) {
+async function uploadVideo(chatId, filePath, onProgress, thumbPath, media) {
   const config = await botConfig();
   const boundary = `----dlrelay${Math.random().toString(16).slice(2)}`;
   const size = statSync(filePath).size;
   const name = filePath.split('/').pop();
+  // Without duration, width and height Telegram shows a video as 0:00 and
+  // guesses the frame. They are read off the finished file with ffprobe.
+  const meta = media && media.duration
+    ? `--${boundary}\r\nContent-Disposition: form-data; name="duration"\r\n\r\n${media.duration}\r\n` +
+      `--${boundary}\r\nContent-Disposition: form-data; name="width"\r\n\r\n${media.width}\r\n` +
+      `--${boundary}\r\nContent-Disposition: form-data; name="height"\r\n\r\n${media.height}\r\n`
+    : '';
   const head = Buffer.from(
     `--${boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n${chatId}\r\n` +
     `--${boundary}\r\nContent-Disposition: form-data; name="supports_streaming"\r\n\r\ntrue\r\n` +
+    meta +
     `--${boundary}\r\nContent-Disposition: form-data; name="video"; filename="${name}"\r\nContent-Type: video/mp4\r\n\r\n`,
   );
   const thumbHead = thumbPath
@@ -928,6 +1044,28 @@ const server = createServer((req, res) => {
 
     // What Telegram has queued for the local session: it should stay at zero,
     // because the local session delivers through its webhook, not a queue.
+    if (url.pathname === '/tg/state') {
+      if (!keyMatches(RELAY_KEY, req.headers['x-relay-key'])) {
+        return send(res, 401, { ok: false, error: 'unauthorized' });
+      }
+      const sessions = {};
+      for (const [chatId, s] of Object.entries(allSessions())) {
+        sessions[chatId] = {
+          step: s.step || null,
+          url: s.url || null,
+          userAgent: s.userAgent || '',
+          referer: s.referer || '',
+          keySet: Boolean(s.key),
+          done: s.done || {},
+          qualities: (s.qualities || []).map((q) => q.label),
+          audio: (s.audio || []).map((a) => a.label),
+          subs: (s.subs || []).map((x) => x.label),
+          messageId: s.messageId || null,
+        };
+      }
+      return send(res, 200, { ok: true, sessions, lastUpload });
+    }
+
     if (url.pathname === '/tg/pending') {
       if (!keyMatches(RELAY_KEY, req.headers['x-relay-key'])) {
         return send(res, 401, { ok: false, error: 'unauthorized' });
