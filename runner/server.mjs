@@ -371,9 +371,11 @@ async function handleMessage(message) {
   const config = await botConfig();
   if (config.owner_chat_id && String(chatId) !== String(config.owner_chat_id)) return;
 
-  // A step of the download flow takes the next message as its answer.
+  // A step of the download flow takes the next message as its answer, and
+  // that includes a value that looks like a URL: the Referer is usually one.
+  // A new flow only starts when no step is waiting.
   const active = session(chatId);
-  if (active.step && !text.startsWith('/') && !DOWNLOAD_RE.test(text)) {
+  if (active.step && !text.startsWith('/')) {
     active.messageId = active.messageId || null;
     if (active.step === 'ua') { active.userAgent = text; active.step = 'referer'; }
     else if (active.step === 'referer') { active.referer = text; active.step = 'key'; }
