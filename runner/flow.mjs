@@ -11,7 +11,7 @@ import { mkdirSync, readdirSync, statSync } from 'node:fs';
 
 const TICK = '✅';
 const CROSS = '❌';
-const BACK = '⬅️ Back';
+export const BACK = '⬅️ Back';
 const REFRESH = '🔄 Refresh';
 
 const sessions = new Map();
