@@ -100,7 +100,9 @@ const HELP = [
   '/help - this list',
   '/On GitHub - start the GitHub relay',
   '/Off GitHub - stop it',
-  '/testfile - send a 60 MB test file through the local Bot API server',
+  '/testfile60 - send a 60 MB test file through the local Bot API server',
+  '/testfile100 - send a 100 MB test file',
+  '/testfile200 - send a 200 MB test file',
 ].join('\n');
 
 const say = (chatId, text, extra = {}) => tg('sendMessage', { chat_id: chatId, text, disable_web_page_preview: true, ...extra });
@@ -129,7 +131,7 @@ async function githubUsage() {
   }
 }
 
-async function runTestFile(chatId) {
+async function runTestFile(chatId, sizeMb) {
   // The script needs the bot token in its environment: the control server is
   // the only place that has it, and it must never appear on a command line.
   const config = await botConfig();
@@ -138,7 +140,7 @@ async function runTestFile(chatId) {
     execFile(
       'bash',
       [join(WORKDIR, 'runner', 'tg-test.sh'), '', String(chatId)],
-      { env: { ...process.env, TG_TOKEN: config.token }, timeout: 600000 },
+      { env: { ...process.env, TG_TOKEN: config.token, TG_TEST_MB: String(sizeMb) }, timeout: 900000 },
       (error, stdout, stderr) => {
         if (error) return resolve({ ok: false, error: String(stderr || error.message).slice(0, 400) });
         try {
@@ -185,9 +187,11 @@ async function handleMessage(message) {
 
   if (lower.startsWith('/start')) return say(chatId, WELCOME, { reply_markup: MAIN_KEYBOARD });
   if (lower.startsWith('/help')) return say(chatId, HELP);
-  if (lower.startsWith('/testfile')) {
-    await say(chatId, 'Sending a 60 MB test file through the local Bot API server…');
-    const result = await runTestFile(chatId);
+  const test = text.match(/^\/testfile(60|100|200)(@\w+)?$/i);
+  if (test) {
+    const sizeMb = Number(test[1]);
+    await say(chatId, `Sending a ${sizeMb} MB test file through the local Bot API server…`);
+    const result = await runTestFile(chatId, sizeMb);
     return say(chatId, result.ok
       ? `Test file sent: ${result.bytes} bytes, Telegram message ${result.message_id}, ${result.seconds}s.`
       : `Test file failed: ${result.error || 'unknown error'}.`);
