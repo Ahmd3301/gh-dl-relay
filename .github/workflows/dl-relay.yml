@@ -76,6 +76,15 @@ jobs:
           fi
           "$RUNNER_TEMP/cloudflared/cloudflared" --version
 
+      # The download phase runs yt-dlp inside the runner.
+      - name: Install yt-dlp
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m pip install --quiet --disable-pip-version-check yt-dlp
+          yt-dlp --version
+          ffmpeg -version | head -1
+
       - name: Serve behind the tunnel until stopped
         shell: bash
         env:
@@ -87,6 +96,8 @@ jobs:
           # own run list with the workflow token.
           GH_RUNNER_TOKEN: ${{ github.token }}
           GH_REPO_FULL: ${{ github.repository }}
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ vars.CF_ACCOUNT_ID }}
           # 5.5 hours, counted from START_EPOCH in the first step.
           RUNTIME_SECONDS: '19800'
         run: |
