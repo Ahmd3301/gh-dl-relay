@@ -79,7 +79,7 @@ jobs:
       # The download phase runs yt-dlp inside the runner. The standalone
       # binary, because pip refuses to install into the system Python on
       # Ubuntu 24.04 (externally managed environment).
-      - name: Install yt-dlp
+      - name: Install yt-dlp and ffmpeg
         shell: bash
         run: |
           set -euo pipefail
@@ -89,6 +89,12 @@ jobs:
           chmod 0755 "$RUNNER_TEMP/yt-dlp"
           echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/yt-dlp" --version
+          # ffmpeg is not preinstalled on ubuntu-latest any more; the merge
+          # step needs it to produce a single mp4.
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg
+          fi
           ffmpeg -version | head -1
 
       - name: Serve behind the tunnel until stopped
