@@ -7,33 +7,7 @@
 // Steps: User-Agent -> Referer -> KEY:IV -> quality -> audio -> subtitles ->
 // Download or Delete. The headers and key feed N_m3u8DL-RE directly.
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-// mp4decrypt (Bento4 1.6.0, Linux x86-64) is vendored in this repository
-// as base64 text under tools/, so no run ever downloads it. It is decoded
-// once per run into the temp directory. On Linux the 20260628 build of
-// N_m3u8DL-RE only accepts the plain name mp4decrypt on PATH (or beside
-// itself): mp4decrypt.exe, or a path passed with
-// --decryption-binary-path alone, still reports "mp4decrypt not found".
-// Both names are written; the plain name is the one handed over and its
-// directory goes on the child's PATH.
-let mp4decryptPath = null;
-function ensureMp4decrypt() {
-  if (mp4decryptPath && existsSync(mp4decryptPath)) return mp4decryptPath;
-  const here = dirname(fileURLToPath(import.meta.url));
-  const encoded = readFileSync(join(here, '..', 'tools', 'mp4decrypt.exe.b64'), 'utf8');
-  const bytes = Buffer.from(encoded, 'base64');
-  const target = join(tmpdir(), 'mp4decrypt');
-  writeFileSync(target, bytes);
-  chmodSync(target, 0o755);
-  writeFileSync(join(tmpdir(), 'mp4decrypt.exe'), bytes);
-  chmodSync(join(tmpdir(), 'mp4decrypt.exe'), 0o755);
-  mp4decryptPath = target;
-  return target;
-}
+import { mkdirSync, readdirSync, statSync } from 'node:fs';
 
 const TICK = '✅';
 const CROSS = '❌';
@@ -512,7 +486,7 @@ export function buildArgs(s) {
   const args = [s.url, '--save-name', name, '-H', 'DNT: 1', '-H', 'Sec-GPC: 1', '-H', 'accept: /, application/vnd.t1c.int-1164'];
   if (s.userAgent) args.push('-H', `User-Agent: ${s.userAgent}`);
   if (s.referer) args.push('-H', `Referer: ${s.referer}`);
-  if (s.key) args.push('--key', s.key, '--decryption-binary-path', ensureMp4decrypt());
+  if (s.key) args.push('--key', s.key);
   const audio = s.audio[s.selectedAudio];
   // This build of N_m3u8DL-RE has no --audio-language; audio is chosen with
   // -sa, the same way video and subtitles are. Passing the other spelling
@@ -522,6 +496,9 @@ export function buildArgs(s) {
   args.push('--sub-format', 'SRT');
   const skipSub = !sub;
   args.push('-M', `format=mp4:skip_sub=${skipSub}`);
+  // Segments are fetched in parallel: the tool's default is one at a time,
+  // which leaves the runner's bandwidth unused.
+  args.push('--thread-count', '16');
   const quality = s.qualities[s.selectedQuality];
   if (quality && quality.height) args.push('-sv', `res=${quality.height}`);
   if (sub && sub.lang) args.push('-ss', `lang=${sub.lang}`);
@@ -565,8 +542,7 @@ export function runDownload(s, workdir, onProgress) {
   // that terminal's width so the status line stays on one row.
   const command = `stty cols 200 rows 50; exec ${['N_m3u8DL-RE', ...args].map(shellQuote).join(' ')}`;
   return new Promise((resolve) => {
-    const env = { ...process.env, PATH: `${tmpdir()}:${process.env.PATH || ''}` };
-    const child = spawn('script', ['-qec', command, '/dev/null'], { cwd: workdir, env });
+    const child = spawn('script', ['-qec', command, '/dev/null'], { cwd: workdir, env: { ...process.env } });
     const screen = createScreen();
     let tail = '';
     let lastStatus = '';
