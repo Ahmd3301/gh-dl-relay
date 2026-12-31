@@ -83,6 +83,13 @@ jobs:
           path: ${{ runner.temp }}/nm3u8dl
           key: ${{ runner.os }}-nm3u8dl-${{ vars.NM3U8DL_VERSION || 'latest' }}
 
+      # ffmpeg and ffprobe are static binaries kept in the cache, the same way
+      # as the downloader. apt on a fresh runner cost six minutes a start.
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ffmpeg
+          key: ${{ runner.os }}-ffmpeg-${{ vars.FFMPEG_VERSION || 'master-latest' }}
+
       - name: Install N_m3u8DL-RE and ffmpeg
         shell: bash
         run: |
@@ -98,11 +105,22 @@ jobs:
           chmod 0755 "$RUNNER_TEMP/nm3u8dl/N_m3u8DL-RE"
           echo "$RUNNER_TEMP/nm3u8dl" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/nm3u8dl/N_m3u8DL-RE" --version
-          if ! command -v ffmpeg >/dev/null 2>&1; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq ffmpeg
+          FFMPEG_DIR="$RUNNER_TEMP/ffmpeg"
+          if [ ! -x "$FFMPEG_DIR/ffmpeg" ]; then
+            mkdir -p "$FFMPEG_DIR"
+            curl -fsSL --retry 3 --retry-delay 2 \
+              "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz" \
+              -o /tmp/ffmpeg.tar.xz
+            rm -rf /tmp/ffmpeg-build
+            mkdir -p /tmp/ffmpeg-build
+            tar -xJf /tmp/ffmpeg.tar.xz -C /tmp/ffmpeg-build
+            cp /tmp/ffmpeg-build/ffmpeg-master-latest-linux64-gpl/bin/ffmpeg \
+               /tmp/ffmpeg-build/ffmpeg-master-latest-linux64-gpl/bin/ffprobe "$FFMPEG_DIR/"
           fi
-          ffmpeg -version | head -1
+          chmod 0755 "$FFMPEG_DIR/ffmpeg" "$FFMPEG_DIR/ffprobe"
+          echo "$FFMPEG_DIR" >> "$GITHUB_PATH"
+          "$FFMPEG_DIR/ffmpeg" -version | head -1
+          "$FFMPEG_DIR/ffprobe" -version | head -1
 
       - name: Serve behind the tunnel until stopped
         shell: bash
