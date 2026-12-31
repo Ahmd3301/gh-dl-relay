@@ -229,7 +229,7 @@ let lastProgress = null;
 let lastThumbAt = null;
 let lastScreen = null;
 // auto: path first, streaming as the fallback. path/stream: forced, for tests.
-let uploadMode = 'auto';
+let uploadMode = 'stream';
 
 async function editScreen(chatId, query, text, keyboard) {
   const messageId = query.message ? query.message.message_id : null;
