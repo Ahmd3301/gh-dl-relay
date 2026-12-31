@@ -58,11 +58,9 @@ runner's local Bot API server does the heavy uploads.
    `/On GitHub`, `/Off GitHub`, `/testfile`.
 4. When a run is live, `runner/tg-setup.sh` pulls the bot settings from the
    Worker over the tunnel, starts `aiogram/telegram-bot-api` in `--local` mode
-   on `127.0.0.1:8081`, and registers the same webhook on that session so
-   updates keep reaching the Worker whichever session Telegram picks.
-   Because the bot is logged in on two servers, Telegram can deliver the same
-   update twice. A Durable Object (`Dedupe`) claims each update id, so every
-   message is answered exactly once.
+   on `127.0.0.1:8081`. That server sends files only: it is left with no
+   webhook and nothing polls it, so Telegram delivers every update to the
+   Worker and nowhere else. One update path, one answer.
 5. The local server lifts Telegram's 50 MB upload limit to 2000 MB.
    `runner/tg-test.sh` generates a 60 MB file and sends it through the local
    server to prove it; the same test is available from the bot as `/testfile`
