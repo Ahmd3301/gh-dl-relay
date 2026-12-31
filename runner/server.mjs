@@ -486,40 +486,23 @@ async function runTheDownload(s) {
     return;
   }
 
-  // The upload's numbers are the bytes actually written to the request and the
-  // measured rate between two of them, not an estimate.
-  state.upload = { pct: 0, done: 0, total: result.file.size, speed: 0 };
+  // The local server reads the file from disk itself, so there are no
+  // byte-by-byte figures to show while it works; the block appears when the
+  // send returns, with the real size and the measured average rate.
   lastEdit = 0;
   let uploaded = null;
   const media = await probeMedia(result.file.path);
   const thumb = await makeThumbnail(result.file.path, media && media.duration);
   lastUpload = { size: result.file.size, media, thumb: Boolean(thumb), at: new Date().toISOString() };
-  let lastSample = { at: Date.now(), sent: 0 };
+  const sendStarted = Date.now();
   try {
-    uploaded = await uploadVideo(s.chatId, result.file.path, (sent, total) => {
-      const now = Date.now();
-      const elapsed = (now - lastSample.at) / 1000;
-      if (elapsed >= 1) {
-        const rate = Math.round((sent - lastSample.sent) / elapsed);
-        // Keep the last real rate: the final frame would otherwise drop to 0
-        // and the line would lose its speed.
-        if (rate > 0) state.upload.speed = rate;
-        lastSample = { at: now, sent };
-      }
-      state.upload.done = sent;
-      state.upload.total = total;
-      state.upload.pct = total ? (sent / total) * 100 : 0;
-      paint();
-    }, thumb, media);
+    uploaded = await uploadVideo(s.chatId, result.file.path, null, thumb, media);
   } catch (error) {
     uploaded = { ok: false, description: String(error.message || error) };
   }
-  if (state.upload) {
-    state.upload.done = result.file.size;
-    state.upload.total = result.file.size;
-    state.upload.pct = 100;
-    await paint(true);
-  }
+  const sendSeconds = Math.max(1, (Date.now() - sendStarted) / 1000);
+  state.upload = { pct: 100, done: result.file.size, total: result.file.size, speed: Math.round(result.file.size / sendSeconds) };
+  await paint(true);
   lastUpload.ok = Boolean(uploaded && uploaded.ok);
   lastUpload.description = (uploaded && uploaded.description) || null;
   lastUpload.messageId = uploaded && uploaded.result ? uploaded.result.message_id : null;
@@ -1026,59 +1009,26 @@ async function makeThumbnail(filePath, duration) {
   return grabFrame(filePath, 1, thumb);
 }
 
+// The local Bot API server reads the file from disk itself when it is handed a
+// file:// URI, so node neither reads the file nor holds it in memory: the
+// bytes go from disk to Telegram once, not twice.
 async function uploadVideo(chatId, filePath, onProgress, thumbPath, media) {
   const config = await botConfig();
-  const boundary = `----dlrelay${Math.random().toString(16).slice(2)}`;
-  const size = statSync(filePath).size;
-  const name = filePath.split('/').pop();
-  // Without duration, width and height Telegram shows a video as 0:00 and
-  // guesses the frame. They are read off the finished file with ffprobe.
-  const meta = media && media.duration
-    ? `--${boundary}\r\nContent-Disposition: form-data; name="duration"\r\n\r\n${media.duration}\r\n` +
-      `--${boundary}\r\nContent-Disposition: form-data; name="width"\r\n\r\n${media.width}\r\n` +
-      `--${boundary}\r\nContent-Disposition: form-data; name="height"\r\n\r\n${media.height}\r\n`
-    : '';
-  const head = Buffer.from(
-    `--${boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n${chatId}\r\n` +
-    `--${boundary}\r\nContent-Disposition: form-data; name="supports_streaming"\r\n\r\ntrue\r\n` +
-    meta +
-    `--${boundary}\r\nContent-Disposition: form-data; name="video"; filename="${name}"\r\nContent-Type: video/mp4\r\n\r\n`,
-  );
-  const thumbHead = thumbPath
-    ? Buffer.from(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="thumbnail"; filename="thumb.jpg"\r\nContent-Type: image/jpeg\r\n\r\n`)
-    : Buffer.alloc(0);
-  const thumbBody = thumbPath ? readFileSync(thumbPath) : Buffer.alloc(0);
-  const tail = Buffer.from(`\r\n--${boundary}--\r\n`);
-  const total = head.length + size + thumbHead.length + thumbBody.length + tail.length;
-  let sent = 0;
-  const stream = new ReadableStream({
-    start(controller) {
-      controller.enqueue(head);
-      sent += head.length;
-      const reader = createReadStream(filePath);
-      reader.on('data', (chunk) => {
-        sent += chunk.length;
-        controller.enqueue(chunk);
-        onProgress(sent, total);
-      });
-      reader.on('end', () => {
-        if (thumbPath) {
-          controller.enqueue(thumbHead);
-          controller.enqueue(thumbBody);
-          sent += thumbHead.length + thumbBody.length;
-        }
-        controller.enqueue(tail);
-        sent += tail.length;
-        controller.close();
-      });
-      reader.on('error', (error) => controller.error(error));
-    },
-  });
+  const payload = {
+    chat_id: chatId,
+    video: `file://${filePath}`,
+    supports_streaming: true,
+  };
+  if (media && media.duration) {
+    payload.duration = media.duration;
+    payload.width = media.width;
+    payload.height = media.height;
+  }
+  if (thumbPath) payload.thumbnail = `file://${thumbPath}`;
   const response = await fetch(`http://127.0.0.1:${TG_PORT}/bot${config.token}/sendVideo`, {
     method: 'POST',
-    headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
-    body: stream,
-    duplex: 'half',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
   });
   return response.json();
 }
