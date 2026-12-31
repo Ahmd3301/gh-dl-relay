@@ -444,9 +444,17 @@ async function runTheDownload(s) {
     lastProgress = text;
     await tg('editMessageText', { chat_id: s.chatId, message_id: s.messageId, text });
   };
+  // Each stage keeps its own measured length: when its first figure arrived
+  // and when it stopped being the current stage.
+  const stageStart = {};
+  const stageSeconds = {};
   const onStage = (status) => {
     if (!status || !status.stage) return;
-    if (lastStage && lastStage !== status.stage && state[lastStage]) state[lastStage].pct = 100;
+    if (!stageStart[status.stage]) stageStart[status.stage] = Date.now();
+    if (lastStage && lastStage !== status.stage) {
+      if (state[lastStage]) state[lastStage].pct = 100;
+      if (stageStart[lastStage]) stageSeconds[lastStage] = Math.round((Date.now() - stageStart[lastStage]) / 1000);
+    }
     lastStage = status.stage;
     const previous = state[status.stage] || {};
     state[status.stage] = {
@@ -464,6 +472,9 @@ async function runTheDownload(s) {
   // upload block appears.
   if (lastStage && state[lastStage]) {
     state[lastStage].pct = 100;
+    if (stageStart[lastStage] && stageSeconds[lastStage] === undefined) {
+      stageSeconds[lastStage] = Math.round((Date.now() - stageStart[lastStage]) / 1000);
+    }
     await paint(true);
   }
   lastScreen = result.screen || null;
@@ -495,6 +506,12 @@ async function runTheDownload(s) {
   const media = await probeMedia(result.file.path);
   const thumb = await makeThumbnail(result.file.path, media && media.duration);
   lastUpload = { size: result.file.size, media, thumb: Boolean(thumb), at: new Date().toISOString() };
+  try {
+    const cfg = await botConfig();
+    lastUpload.botUsername = cfg.bot_username || null;
+  } catch {
+    lastUpload.botUsername = null;
+  }
   const sendStarted = Date.now();
   try {
     uploaded = await uploadVideo(s.chatId, result.file.path, null, thumb, media);
@@ -512,6 +529,22 @@ async function runTheDownload(s) {
     ? { duration: uploaded.result.video.duration, width: uploaded.result.video.width, height: uploaded.result.video.height, fileSize: uploaded.result.video.file_size }
     : null;
   if (uploaded && uploaded.ok) {
+    // The caption carries the whole run, so it is written after the send when
+    // the finish time is known, and set with editMessageCaption.
+    const finishedAt = Date.now();
+    const messageId = uploaded.result ? uploaded.result.message_id : null;
+    if (messageId) {
+      const caption = buildCaption(s, result.file.size, state, stageSeconds, s.startedAt, finishedAt, sendSeconds);
+      const edited = await tg('editMessageCaption', {
+        chat_id: s.chatId,
+        message_id: messageId,
+        caption: caption.text,
+        caption_entities: caption.entities,
+      });
+      lastUpload.caption = caption.text;
+      lastUpload.captionOk = Boolean(edited && edited.ok);
+      lastUpload.captionError = edited && edited.ok ? null : String((edited && edited.description) || 'unknown');
+    }
     // The video replaces the progress message: no leftover "Uploading" line
     // behind it.
     await tg('deleteMessage', { chat_id: s.chatId, message_id: s.messageId });
@@ -567,6 +600,7 @@ async function startFromLine(chatId, line) {
   }
   const fresh = startSession(chatId, line.url);
   fresh.chatId = chatId;
+  fresh.startedAt = Date.now();
   if (line.userAgent !== undefined) {
     fresh.userAgent = line.userAgent;
     markDone(fresh, 'ua');
@@ -662,6 +696,7 @@ async function handleMessage(message) {
   if (DOWNLOAD_RE.test(text)) {
     const fresh = startSession(chatId, text);
     fresh.chatId = chatId;
+    fresh.startedAt = Date.now();
     const screen = screenFor(fresh);
     const sent = await tg('sendMessage', { chat_id: chatId, text: screen.text, reply_markup: screen.keyboard });
     fresh.messageId = sent && sent.result ? sent.result.message_id : null;
@@ -1019,6 +1054,46 @@ async function makeThumbnail(filePath, duration) {
 //      file through memory.
 // The path forms only work when the server runs in local mode and the file is
 // visible inside its container.
+// The caption: one plain line with the quality and the file size, then a real
+// Telegram blockquote holding the detail. The quote is an entity, not a ">"
+// character, and the numbers are the same measurements the progress bars used.
+function clockIn(ms) {
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Africa/Cairo',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(new Date(ms));
+}
+
+function captionSize(bytes) {
+  const units = ['B', 'KB', 'MB', 'GB'];
+  let value = Math.max(0, Number(bytes) || 0);
+  let index = 0;
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024;
+    index += 1;
+  }
+  return `${value.toFixed(units[index] === 'B' || units[index] === 'KB' ? 0 : (value < 10 ? 1 : 0))}${units[index]}`;
+}
+
+function buildCaption(s, fileSize, state, stageSeconds, startedAt, finishedAt, uploadSeconds) {
+  const quality = (s.qualities && s.qualities[s.selectedQuality] && s.qualities[s.selectedQuality].label) || 'video';
+  const head = `${quality} • ${captionSize(fileSize)}`;
+  const video = state.video || {};
+  const audio = state.audio || {};
+  const parts = [`Video ${captionSize(video.done || fileSize)} (${stageSeconds.video || 0}s)`];
+  if (audio.done) parts.push(`Audio ${captionSize(audio.done)} (${stageSeconds.audio || 0}s)`);
+  const lines = [
+    `Downloaded: ${parts.join(' | ')}`,
+    `Uploaded: ${captionSize(fileSize)} (${uploadSeconds}s)`,
+    `Started: ${clockIn(startedAt || finishedAt)} | Finish: ${clockIn(finishedAt)}`,
+    `@${(lastUpload && lastUpload.botUsername) || 'EgyBestSportsBot'}`,
+  ];
+  const text = `${head}\n${lines.join('\n')}`;
+  return { text, entities: [{ type: 'blockquote', offset: head.length + 1, length: text.length - head.length - 1 }] };
+}
+
 async function uploadVideo(chatId, filePath, onProgress, thumbPath, media) {
   const config = await botConfig();
   const url = `http://127.0.0.1:${TG_PORT}/bot${config.token}/sendVideo`;
