@@ -74,7 +74,7 @@ ME=""
 for _ in $(seq 1 60); do
   ME="$(curl -sS --max-time 5 "http://127.0.0.1:${PORT}/bot${TOKEN}/getMe" 2>/dev/null || true)"
   printf '%s' "$ME" | grep -q '"ok":true' && break
-  sleep 2
+  sleep 3
 done
 if ! printf '%s' "$ME" | grep -q '"ok":true'; then
   echo "telegram: local Bot API server did not answer getMe"
@@ -92,16 +92,21 @@ print((json.load(sys.stdin).get("result") or {}).get("username",""))')"
 # header is required, so the route cannot be driven by anyone else.
 LOCAL_WEBHOOK="failed"
 LOCAL_WEBHOOK_DETAIL=""
+sleep 2
 for HOOK_URL in "http://127.0.0.1:${CONTROL_PORT:-8080}/tg/update" "${FRONT_URL}/tg/update"; do
-  LOCAL_HOOK="$(curl -sS --max-time 20 -X POST "http://127.0.0.1:${PORT}/bot${TOKEN}/setWebhook" \
-    -d "url=${HOOK_URL}" \
-    -d "secret_token=${WEBHOOK_SECRET}" \
-    -d 'allowed_updates=["message","callback_query"]' 2>/dev/null || true)"
-  LOCAL_WEBHOOK_DETAIL="$(printf '%s' "$LOCAL_HOOK" | head -c 300)"
-  if printf '%s' "$LOCAL_HOOK" | grep -q '"ok":true'; then
-    LOCAL_WEBHOOK="$HOOK_URL"
-    break
-  fi
+  for attempt in 1 2 3; do
+    LOCAL_HOOK="$(curl -sS --max-time 20 -X POST "http://127.0.0.1:${PORT}/bot${TOKEN}/setWebhook" \
+      -d "url=${HOOK_URL}" \
+      -d "secret_token=${WEBHOOK_SECRET}" \
+      -d 'allowed_updates=["message","callback_query"]' 2>/dev/null || true)"
+    LOCAL_WEBHOOK_DETAIL="$(printf '%s' "$LOCAL_HOOK" | head -c 300)"
+    if printf '%s' "$LOCAL_HOOK" | grep -q '"ok":true'; then
+      LOCAL_WEBHOOK="$HOOK_URL"
+      break 2
+    fi
+    # The local server rate-limits; a short wait and a retry is expected here.
+    sleep 3
+  done
 done
 echo "telegram: local session webhook: ${LOCAL_WEBHOOK}"
 
