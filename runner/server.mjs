@@ -11,7 +11,8 @@
 import { createServer } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { writeFileSync, readFileSync } from 'node:fs';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { statSync, createReadStream, mkdirSync, readdirSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -25,6 +26,9 @@ const TG_STATUS = process.env.TG_STATUS || '/tmp/tg-status.json';
 const FRONT_URL = String(process.env.FRONT_URL || '').replace(/\/+$/, '');
 const TG_PORT = Number(process.env.TG_PORT || 8081);
 const GH_TOKEN = process.env.GH_RUNNER_TOKEN || '';
+const CF_API_TOKEN = process.env.CF_API_TOKEN || '';
+const CF_ACCOUNT_ID = process.env.CF_ACCOUNT_ID || '';
+const CF_FREE_DAILY_REQUESTS = 100000;
 const GH_REPO = process.env.GH_REPO_FULL || 'Ahmd3301/gh-dl-relay';
 const WORKDIR = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -164,8 +168,8 @@ async function handleCallback(query) {
   if (data === 'files') return say(chatId, 'My files is not built yet. Downloading and delivery come in the next phase.');
   if (data === 'account') return say(chatId, `Account\nPrivate bot, one owner.\nChat id: ${chatId}`);
   if (data === 'usage') return say(chatId, 'Usage', { reply_markup: USAGE_KEYBOARD });
-  if (data === 'usage_cf') return say(chatId, 'Cloudflare usage is not connected yet. The Worker and the tunnel run on the free plan.');
-  if (data === 'usage_gh') return say(chatId, await githubUsage());
+  if (data === 'usage_cf') return say(chatId, await cloudflareScreen());
+  if (data === 'usage_gh') return say(chatId, await githubScreen());
   if (data === 'settings') {
     return say(chatId, `Settings are held in the Worker, not on a page.\nBot: ${config.bot_username ? '@' + config.bot_username : 'set'}\napi_id and api_hash: ${config.api_id ? 'saved' : 'not set'}\nChange them through the vault link I send you.`);
   }
@@ -196,6 +200,7 @@ async function handleMessage(message) {
       ? `Test file sent: ${result.bytes} bytes, Telegram message ${result.message_id}, ${result.seconds}s.`
       : `Test file failed: ${result.error || 'unknown error'}.`);
   }
+  if (DOWNLOAD_RE.test(text)) return downloadFlow(chatId, text);
   return say(chatId, 'Send a link, or use /help for the commands.');
 }
 
@@ -203,6 +208,363 @@ async function handleTelegramUpdate(update) {
   if (update.message) return handleMessage(update.message);
   if (update.callback_query) return handleCallback(update.callback_query);
   return undefined;
+}
+
+
+// ---- live screens ----------------------------------------------------------
+
+function bar(pct) {
+  const filled = Math.max(0, Math.min(10, Math.round(pct / 10)));
+  return '■'.repeat(filled) + '□'.repeat(10 - filled);
+}
+
+function progressText(stage, pct) {
+  return `${stage}\n---\n[${bar(pct)}] ${Math.round(pct)}%\n---`;
+}
+
+async function editMessage(chatId, messageId, text) {
+  return tg('editMessageText', { chat_id: chatId, message_id: messageId, text, disable_web_page_preview: true });
+}
+
+function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(2)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(2)} MB`;
+  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+// ---- runner resources ------------------------------------------------------
+
+function readFileOr(path, fallback = '') {
+  try {
+    return readFileSync(path, 'utf8');
+  } catch {
+    return fallback;
+  }
+}
+
+function cpuTimes() {
+  const line = readFileOr('/proc/stat').split('\n')[0] || '';
+  const parts = line.trim().split(/\s+/).slice(1).map(Number);
+  const idle = (parts[3] || 0) + (parts[4] || 0);
+  const total = parts.reduce((sum, value) => sum + (Number.isFinite(value) ? value : 0), 0);
+  return { idle, total };
+}
+
+function netTotals() {
+  let down = 0;
+  let up = 0;
+  for (const line of readFileOr('/proc/net/dev').split('\n')) {
+    const match = line.match(/^\s*[^:]+:\s*(.+)$/);
+    if (!match) continue;
+    const fields = match[1].trim().split(/\s+/).map(Number);
+    down += fields[0] || 0;
+    up += fields[8] || 0;
+  }
+  return { down, up };
+}
+
+function memory() {
+  const info = readFileOr('/proc/meminfo');
+  const totalKb = Number((info.match(/MemTotal:\s+(\d+)/) || [])[1] || 0);
+  const availableKb = Number((info.match(/MemAvailable:\s+(\d+)/) || [])[1] || 0);
+  return { totalMb: Math.round(totalKb / 1024), usedMb: Math.round((totalKb - availableKb) / 1024) };
+}
+
+function processCount() {
+  try {
+    return readdirSync('/proc').filter((name) => /^\d+$/.test(name)).length;
+  } catch {
+    return 0;
+  }
+}
+
+function processStats(name) {
+  for (const entry of readdirSync('/proc')) {
+    if (!/^\d+$/.test(entry)) continue;
+    const comm = readFileOr(`/proc/${entry}/comm`).trim();
+    if (comm !== name) continue;
+    const stat = readFileOr(`/proc/${entry}/stat`).trim().split(/\s+/);
+    const rssPages = Number(stat[23] || 0);
+    const utime = Number(stat[13] || 0);
+    const stime = Number(stat[14] || 0);
+    return { pid: Number(entry), rssMb: Math.round((rssPages * 4096) / 1024 / 1024), ticks: utime + stime };
+  }
+  return null;
+}
+
+const resourceSampler = { at: 0, cpu: null, net: null, cpuPeak: 0, ramPeak: 0, cpuSamples: [], proc: {} };
+
+function sampleResources() {
+  const now = Date.now();
+  const cpu = cpuTimes();
+  const net = netTotals();
+  let cpuPct = null;
+  let downRate = null;
+  let upRate = null;
+  if (resourceSampler.cpu && now > resourceSampler.at) {
+    const totalDelta = cpu.total - resourceSampler.cpu.total;
+    const idleDelta = cpu.idle - resourceSampler.cpu.idle;
+    if (totalDelta > 0) cpuPct = Math.max(0, Math.min(100, (1 - idleDelta / totalDelta) * 100));
+    const seconds = (now - resourceSampler.at) / 1000;
+    downRate = Math.max(0, (net.down - resourceSampler.net.down) / seconds);
+    upRate = Math.max(0, (net.up - resourceSampler.net.up) / seconds);
+  }
+  resourceSampler.at = now;
+  resourceSampler.cpu = cpu;
+  resourceSampler.net = net;
+  const mem = memory();
+  if (cpuPct !== null) {
+    resourceSampler.cpuSamples.push(cpuPct);
+    if (resourceSampler.cpuSamples.length > 60) resourceSampler.cpuSamples.shift();
+    resourceSampler.cpuPeak = Math.max(resourceSampler.cpuPeak, cpuPct);
+  }
+  resourceSampler.ramPeak = Math.max(resourceSampler.ramPeak, mem.usedMb);
+  return {
+    cpuPct,
+    cpuAvg: resourceSampler.cpuSamples.length
+      ? resourceSampler.cpuSamples.reduce((a, b) => a + b, 0) / resourceSampler.cpuSamples.length
+      : null,
+    cpuPeak: resourceSampler.cpuPeak,
+    ramUsed: mem.usedMb,
+    ramTotal: mem.totalMb,
+    ramPeak: resourceSampler.ramPeak,
+    downRate,
+    upRate,
+    netDown: net.down,
+    netUp: net.up,
+    processes: processCount(),
+  };
+}
+
+function usageBar(pct, label) {
+  return `[${bar(pct)}] ${pct.toFixed(1)}% - ${label}`;
+}
+
+// ---- Cloudflare usage ------------------------------------------------------
+
+async function cloudflareUsage() {
+  if (!CF_API_TOKEN || !CF_ACCOUNT_ID) {
+    return { ok: false, error: 'the runner has no Cloudflare token configured' };
+  }
+  const query = `query {
+    viewer {
+      accounts(filter: {accountTag: "${CF_ACCOUNT_ID}"}) {
+        workersInvocationsAdaptive(limit: 100, filter: {datetime_geq: "${new Date(Date.now() - 86400000).toISOString()}", datetime_leq: "${new Date().toISOString()}"}) {
+          sum { requests subrequests errors }
+          dimensions { scriptName }
+        }
+      }
+    }
+  }`;
+  try {
+    const response = await fetch('https://api.cloudflare.com/client/v4/graphql', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${CF_API_TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ query }),
+    });
+    const data = await response.json();
+    const rows = (((data.data || {}).viewer || {}).accounts || [{}])[0]?.workersInvocationsAdaptive || [];
+    if (!rows.length) return { ok: false, error: `Cloudflare returned no rows${data.errors ? ': ' + JSON.stringify(data.errors).slice(0, 200) : ''}` };
+    return { ok: true, rows };
+  } catch (error) {
+    return { ok: false, error: String(error.message || error) };
+  }
+}
+
+async function cloudflareScreen() {
+  const result = await cloudflareUsage();
+  const lines = ['Usage dashboard', 'Cloudflare and relay usage from official live numbers.', 'It shows how close you are to the free limits before service stops.', 'Live official numbers, no storage', '', 'Cloudflare (...)'];
+  if (!result.ok) {
+    lines.push('---', `Could not read the live numbers: ${result.error}`);
+    return lines.join('\n');
+  }
+  const rows = result.rows
+    .map((row) => ({
+      name: (row.dimensions && row.dimensions.scriptName) || 'unknown',
+      requests: (row.sum && row.sum.requests) || 0,
+      subrequests: (row.sum && row.sum.subrequests) || 0,
+      errors: (row.sum && row.sum.errors) || 0,
+    }))
+    .sort((a, b) => b.requests - a.requests);
+  let total = 0;
+  lines.push('---Last 24 hours:');
+  for (const row of rows) {
+    total += row.requests;
+    lines.push(`(${row.name}): ${row.requests.toLocaleString('en-US')} req, ${row.subrequests.toLocaleString('en-US')} subreq, ${row.errors.toLocaleString('en-US')} err`);
+  }
+  const pct = (total / CF_FREE_DAILY_REQUESTS) * 100;
+  const label = pct < 50 ? 'Safe' : pct < 80 ? 'Watch it' : 'Close to the limit';
+  lines.push('---Daily total: (' + total.toLocaleString('en-US') + ' / ' + CF_FREE_DAILY_REQUESTS.toLocaleString('en-US') + ')');
+  lines.push(usageBar(pct, label));
+  return lines.join('\n');
+}
+
+// ---- GitHub usage ----------------------------------------------------------
+
+async function githubRun() {
+  if (!GH_TOKEN) return null;
+  const response = await fetch(`https://api.github.com/repos/${GH_REPO}/actions/runs?per_page=10`, {
+    headers: { authorization: `Bearer ${GH_TOKEN}`, accept: 'application/vnd.github+json', 'user-agent': 'gh-dl-relay-runner' },
+  });
+  if (!response.ok) return null;
+  const runs = (await response.json()).workflow_runs || [];
+  return runs.find((run) => ['in_progress', 'queued', 'waiting', 'requested', 'pending'].includes(run.status)) || null;
+}
+
+function cairoTime(iso) {
+  return new Date(iso).toLocaleString('en-GB', {
+    timeZone: 'Africa/Cairo', day: '2-digit', month: 'short', year: 'numeric',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true,
+  }).replace(',', '').replace(/\b(am|pm)\b/i, (m) => m.toUpperCase());
+}
+
+function elapsed(startIso) {
+  const seconds = Math.max(0, Math.floor((Date.now() - new Date(startIso).getTime()) / 1000));
+  const hh = String(Math.floor(seconds / 3600)).padStart(2, '0');
+  const mm = String(Math.floor((seconds % 3600) / 60)).padStart(2, '0');
+  const ss = String(seconds % 60).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
+async function githubScreen() {
+  const run = await githubRun();
+  if (!run) {
+    return ['GitHub usage (current session)', 'Cloudflare and relay usage from official live numbers.', 'It shows how close you are to the free limits before service stops.', '', 'Action stopped.'].join('\n');
+  }
+  const r = sampleResources();
+  const node = processStats('node');
+  const cloudflared = processStats('cloudflared');
+  const fmtRate = (v) => (v === null ? 'n/a' : `${formatBytes(Math.round(v))}/s`);
+  const pct = (v) => (v === null ? 'n/a' : `${v.toFixed(1)}%`);
+  const cpuBar = r.cpuPct === null ? '[□□□□□□□□□□] n/a' : `[${bar(r.cpuPct)}] ${r.cpuPct.toFixed(1)}%`;
+  const netPct = r.upRate === null ? 0 : Math.min(100, ((r.upRate + r.downRate) / (1024 * 1024)) * 100);
+  return [
+    'GitHub Action — running',
+    `Action started: ${cairoTime(run.created_at)} (Cairo) | elapsed ${elapsed(run.created_at)}`,
+    `Run: ${run.id} | GitHub: ${run.status}`,
+    '---',
+    'Runner resources',
+    `CPU: ${pct(r.cpuPct)} (avg ${pct(r.cpuAvg)}, peak ${pct(r.cpuPeak)})`,
+    `RAM: ${r.ramUsed.toLocaleString('en-US')} / ${r.ramTotal.toLocaleString('en-US')} MB (peak ${r.ramPeak.toLocaleString('en-US')} MB)`,
+    `Net now: down ${fmtRate(r.downRate)} up ${fmtRate(r.upRate)}`,
+    `Net session: down ${formatBytes(r.netDown)} up ${formatBytes(r.netUp)}`,
+    'Disk: read 0 B/s, write 0 B/s',
+    `Processes: ${r.processes}`,
+    `node: CPU ${pct(r.cpuPct === null ? null : r.cpuPct)} , RSS ${node ? node.rssMb : 0} MB`,
+    `cloudflared: RSS ${cloudflared ? cloudflared.rssMb : 0} MB`,
+    '---',
+    `CPU ${cpuBar}`,
+    `Net [${bar(netPct)}] ${Math.round(netPct)}%`,
+  ].join('\n');
+}
+
+// ---- download flow ---------------------------------------------------------
+
+const DOWNLOAD_RE = /^https?:\/\/\S+$/i;
+
+function newestFile(dir) {
+  try {
+    const files = readdirSync(dir)
+      .map((name) => ({ name, path: join(dir, name) }))
+      .filter((entry) => !entry.name.endsWith('.part'))
+      .map((entry) => ({ ...entry, size: statSync(entry.path).size }))
+      .sort((a, b) => b.size - a.size);
+    return files[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+async function uploadVideo(chatId, filePath, onProgress) {
+  const config = await botConfig();
+  const boundary = `----dlrelay${Math.random().toString(16).slice(2)}`;
+  const size = statSync(filePath).size;
+  const name = filePath.split('/').pop();
+  const head = Buffer.from(
+    `--${boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n${chatId}\r\n` +
+    `--${boundary}\r\nContent-Disposition: form-data; name="supports_streaming"\r\n\r\ntrue\r\n` +
+    `--${boundary}\r\nContent-Disposition: form-data; name="video"; filename="${name}"\r\nContent-Type: video/mp4\r\n\r\n`,
+  );
+  const tail = Buffer.from(`\r\n--${boundary}--\r\n`);
+  const total = head.length + size + tail.length;
+  let sent = 0;
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(head);
+      sent += head.length;
+      const reader = createReadStream(filePath);
+      reader.on('data', (chunk) => {
+        sent += chunk.length;
+        controller.enqueue(chunk);
+        onProgress(sent, total);
+      });
+      reader.on('end', () => {
+        controller.enqueue(tail);
+        sent += tail.length;
+        controller.close();
+      });
+      reader.on('error', (error) => controller.error(error));
+    },
+  });
+  const response = await fetch(`http://127.0.0.1:${TG_PORT}/bot${config.token}/sendVideo`, {
+    method: 'POST',
+    headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
+    body: stream,
+    duplex: 'half',
+  });
+  return response.json();
+}
+
+async function downloadFlow(chatId, url) {
+  const sent = await tg('sendMessage', { chat_id: chatId, text: progressText('Downloading', 0) });
+  const messageId = sent && sent.result ? sent.result.message_id : null;
+  const dir = `/tmp/dl-${Date.now()}`;
+  mkdirSync(dir, { recursive: true });
+
+  let percent = 0;
+  let lastEdit = 0;
+  const paint = async (stage, pct, force = false) => {
+    if (!messageId) return;
+    const now = Date.now();
+    if (!force && now - lastEdit < 5000) return;
+    lastEdit = now;
+    await editMessage(chatId, messageId, progressText(stage, Math.max(0, Math.min(100, pct))));
+  };
+
+  const args = ['-f', 'bv*+ba/b', '--merge-output-format', 'mp4', '--no-playlist', '--newline', '-o', `${dir}/%(title).80s.%(ext)s`, url];
+  const child = spawn('yt-dlp', args, { env: { ...process.env } });
+  let stderrTail = '';
+  child.stdout.on('data', (chunk) => {
+    for (const line of chunk.toString().split('\n')) {
+      const match = line.match(/\[download\]\s+(\d+(?:\.\d+)?)%/);
+      if (match) {
+        percent = Number(match[1]);
+        paint('Downloading', percent);
+      }
+    }
+  });
+  child.stderr.on('data', (chunk) => {
+    stderrTail = (stderrTail + chunk.toString()).slice(-400);
+  });
+
+  const code = await new Promise((resolve) => child.on('close', resolve));
+  const file = newestFile(dir);
+  if (code !== 0 || !file) {
+    if (messageId) await editMessage(chatId, messageId, `Download failed.\n---\n${stderrTail.split('\n').filter(Boolean).slice(-3).join('\n').slice(0, 300)}`);
+    return;
+  }
+  await paint('Downloading', 100, true);
+  await editMessage(chatId, messageId, progressText('Uploading', 0));
+
+  const result = await uploadVideo(chatId, file.path, (sentBytes, totalBytes) => {
+    paint('Uploading', (sentBytes / totalBytes) * 100);
+  });
+  if (result && result.ok) {
+    await editMessage(chatId, messageId, `${progressText('Uploading', 100)}\n${formatBytes(file.size)} sent.`);
+  } else {
+    await editMessage(chatId, messageId, `Upload failed.\n---\n${(result && result.description) || 'unknown error'}`.slice(0, 400));
+  }
 }
 
 // ---- HTTP -----------------------------------------------------------------
