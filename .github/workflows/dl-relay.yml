@@ -76,13 +76,19 @@ jobs:
           fi
           "$RUNNER_TEMP/cloudflared/cloudflared" --version
 
-      # The download phase runs yt-dlp inside the runner.
+      # The download phase runs yt-dlp inside the runner. The standalone
+      # binary, because pip refuses to install into the system Python on
+      # Ubuntu 24.04 (externally managed environment).
       - name: Install yt-dlp
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m pip install --quiet --disable-pip-version-check yt-dlp
-          yt-dlp --version
+          curl -fsSL --retry 3 --retry-delay 2 \
+            https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp \
+            -o "$RUNNER_TEMP/yt-dlp"
+          chmod 0755 "$RUNNER_TEMP/yt-dlp"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/yt-dlp" --version
           ffmpeg -version | head -1
 
       - name: Serve behind the tunnel until stopped
