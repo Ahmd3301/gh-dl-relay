@@ -12,6 +12,7 @@ import { createServer } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { writeFileSync, readFileSync } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
+import { startSession, hasSession, session, screenFor, probe, runDownload, progressText as flowProgress } from './flow.mjs';
 import { statSync, createReadStream, mkdirSync, readdirSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -157,23 +158,187 @@ async function runTestFile(chatId, sizeMb) {
   });
 }
 
+async function editScreen(chatId, query, text, keyboard) {
+  const messageId = query.message ? query.message.message_id : null;
+  if (!messageId) return say(chatId, text, keyboard ? { reply_markup: keyboard } : {});
+  return tg('editMessageText', {
+    chat_id: chatId,
+    message_id: messageId,
+    text,
+    disable_web_page_preview: true,
+    ...(keyboard ? { reply_markup: keyboard } : {}),
+  });
+}
+
+async function paintScreen(s) {
+  const screen = screenFor(s);
+  if (!s.messageId) return;
+  await tg('editMessageText', {
+    chat_id: s.chatId,
+    message_id: s.messageId,
+    text: screen.text,
+    disable_web_page_preview: true,
+    reply_markup: screen.keyboard,
+  });
+}
+
+async function handleFlowCallback(chatId, query, data) {
+  const s = session(chatId);
+  if (!s.step) return false;
+  s.messageId = query.message ? query.message.message_id : s.messageId;
+  s.chatId = chatId;
+
+  if (data === 'del') {
+    sessions_delete(chatId);
+    await editScreen(chatId, query, 'Deleted.');
+    return true;
+  }
+  if (data === 'nav:refresh') {
+    if (['quality', 'audio', 'subs'].includes(s.step)) {
+      try {
+        await probe(s);
+      } catch (error) {
+        await editScreen(chatId, query, `Could not read the link: ${String(error.message || error)}`);
+        return true;
+      }
+    }
+    await paintScreen(s);
+    return true;
+  }
+  if (data === 'nav:back') {
+    const order = ['ua', 'referer', 'key', 'quality', 'audio', 'subs', 'confirm'];
+    const index = order.indexOf(s.step);
+    if (index > 0) s.step = order[index - 1];
+    await paintScreen(s);
+    return true;
+  }
+  if (data.startsWith('skip:')) {
+    const which = data.split(':')[1];
+    if (which === 'ua') { s.userAgent = ''; s.step = 'referer'; }
+    if (which === 'referer') { s.referer = ''; s.step = 'key'; }
+    if (which === 'key') { s.key = ''; s.step = 'quality'; await loadStreams(s, query); return true; }
+    if (which === 'subs') { s.selectedSubs = null; s.step = 'confirm'; }
+    await paintScreen(s);
+    return true;
+  }
+  if (data.startsWith('q:')) {
+    s.selectedQuality = Number(data.split(':')[1]);
+    await paintScreen(s);
+    return true;
+  }
+  if (data.startsWith('a:')) {
+    s.selectedAudio = Number(data.split(':')[1]);
+    await paintScreen(s);
+    return true;
+  }
+  if (data.startsWith('s:')) {
+    s.selectedSubs = Number(data.split(':')[1]);
+    await paintScreen(s);
+    return true;
+  }
+  if (data.startsWith('cont:')) {
+    const which = data.split(':')[1];
+    if (which === 'quality') {
+      if (s.selectedQuality === null) {
+        await tg('answerCallbackQuery', { callback_query_id: query.id, text: 'Pick a quality first', show_alert: false });
+        return true;
+      }
+      s.step = 'audio';
+      await paintScreen(s);
+      return true;
+    }
+    if (which === 'audio') { s.step = 'subs'; await paintScreen(s); return true; }
+    if (which === 'subs') { s.step = 'confirm'; await paintScreen(s); return true; }
+  }
+  if (data === 'dl') {
+    s.step = 'downloading';
+    await editScreen(chatId, query, flowProgress('Downloading', 0));
+    await runTheDownload(s);
+    return true;
+  }
+  return true;
+}
+
+function sessions_delete(chatId) {
+  const s = session(chatId);
+  for (const key of Object.keys(s)) delete s[key];
+}
+
+async function loadStreams(s, query) {
+  try {
+    await probe(s);
+  } catch (error) {
+    if (s.messageId) {
+      await tg('editMessageText', {
+        chat_id: s.chatId, message_id: s.messageId,
+        text: `Could not read the link: ${String(error.message || error)}`,
+      });
+    }
+    return;
+  }
+  s.step = 'quality';
+  await paintScreen(s);
+}
+
+async function runTheDownload(s) {
+  const workdir = `/tmp/dl-${Date.now()}`;
+  let lastEdit = 0;
+  const paint = async (stage, pct) => {
+    const now = Date.now();
+    if (now - lastEdit < 5000) return;
+    lastEdit = now;
+    await tg('editMessageText', {
+      chat_id: s.chatId, message_id: s.messageId,
+      text: flowProgress(stage, Math.max(0, Math.min(100, pct))),
+    });
+  };
+  const result = await runDownload(s, workdir, (pct) => paint('Downloading', pct));
+  if (!result.file) {
+    await tg('editMessageText', {
+      chat_id: s.chatId, message_id: s.messageId,
+      text: `Download failed.\n---\n${(result.tail || '').split('\n').filter(Boolean).slice(-3).join('\n').slice(0, 300)}`,
+    });
+    sessions_delete(s.chatId);
+    return;
+  }
+  await tg('editMessageText', { chat_id: s.chatId, message_id: s.messageId, text: flowProgress('Uploading', 0) });
+  lastEdit = 0;
+  const uploaded = await uploadVideo(s.chatId, result.file.path, (sent, total) => paint('Uploading', (sent / total) * 100));
+  if (uploaded && uploaded.ok) {
+    await tg('editMessageText', {
+      chat_id: s.chatId, message_id: s.messageId,
+      text: `${flowProgress('Uploading', 100)}\n${formatBytes(result.file.size)} sent.`,
+    });
+  } else {
+    await tg('editMessageText', {
+      chat_id: s.chatId, message_id: s.messageId,
+      text: `Upload failed.\n---\n${(uploaded && uploaded.description) || 'unknown error'}`.slice(0, 400),
+    });
+  }
+  sessions_delete(s.chatId);
+}
+
 async function handleCallback(query) {
   const chatId = query.message ? query.message.chat.id : null;
   if (chatId === null) return;
   const config = await botConfig();
   if (config.owner_chat_id && String(chatId) !== String(config.owner_chat_id)) return;
-  await tg('answerCallbackQuery', { callback_query_id: query.id });
   const data = query.data || '';
-
-  if (data === 'files') return say(chatId, 'My files is not built yet. Downloading and delivery come in the next phase.');
-  if (data === 'account') return say(chatId, `Account\nPrivate bot, one owner.\nChat id: ${chatId}`);
-  if (data === 'usage') return say(chatId, 'Usage', { reply_markup: USAGE_KEYBOARD });
-  if (data === 'usage_cf') return say(chatId, await cloudflareScreen());
-  if (data === 'usage_gh') return say(chatId, await githubScreen());
-  if (data === 'settings') {
-    return say(chatId, `Settings are held in the Worker, not on a page.\nBot: ${config.bot_username ? '@' + config.bot_username : 'set'}\napi_id and api_hash: ${config.api_id ? 'saved' : 'not set'}\nChange them through the vault link I send you.`);
+  if (await handleFlowCallback(chatId, query, data)) {
+    await tg('answerCallbackQuery', { callback_query_id: query.id });
+    return;
   }
-  if (data === 'home') return say(chatId, WELCOME, { reply_markup: MAIN_KEYBOARD });
+  await tg('answerCallbackQuery', { callback_query_id: query.id });
+
+  if (data === 'files') return editScreen(chatId, query, 'My files is not built yet. Downloading and delivery come in the next phase.');
+  if (data === 'account') return editScreen(chatId, query, `Account\nPrivate bot, one owner.\nChat id: ${chatId}`);
+  if (data === 'usage') return editScreen(chatId, query, 'Usage', USAGE_KEYBOARD);
+  if (data === 'usage_cf') return editScreen(chatId, query, await cloudflareScreen());
+  if (data === 'usage_gh') return editScreen(chatId, query, await githubScreen());
+  if (data === 'settings') {
+    return editScreen(chatId, query, `Settings are held in the Worker, not on a page.\nBot: ${config.bot_username ? '@' + config.bot_username : 'set'}\napi_id and api_hash: ${config.api_id ? 'saved' : 'not set'}\nChange them through the vault link I send you.`);
+  }
+  if (data === 'home') return editScreen(chatId, query, WELCOME, MAIN_KEYBOARD);
   return undefined;
 }
 
@@ -183,6 +348,17 @@ async function handleMessage(message) {
   if (!text) return;
   const config = await botConfig();
   if (config.owner_chat_id && String(chatId) !== String(config.owner_chat_id)) return;
+
+  // A step of the download flow takes the next message as its answer.
+  const active = session(chatId);
+  if (active.step && !text.startsWith('/') && !DOWNLOAD_RE.test(text)) {
+    active.messageId = active.messageId || null;
+    if (active.step === 'ua') { active.userAgent = text; active.step = 'referer'; }
+    else if (active.step === 'referer') { active.referer = text; active.step = 'key'; }
+    else if (active.step === 'key') { active.key = text; active.step = 'quality'; await loadStreams(active, null); return; }
+    await paintScreen(active);
+    return;
+  }
 
   const lower = text.toLowerCase();
   // /On and /Off belong to the Worker; the runner must stay silent on them so
@@ -200,7 +376,14 @@ async function handleMessage(message) {
       ? `Test file sent: ${result.bytes} bytes, Telegram message ${result.message_id}, ${result.seconds}s.`
       : `Test file failed: ${result.error || 'unknown error'}.`);
   }
-  if (DOWNLOAD_RE.test(text)) return downloadFlow(chatId, text);
+  if (DOWNLOAD_RE.test(text)) {
+    const fresh = startSession(chatId, text);
+    fresh.chatId = chatId;
+    const screen = screenFor(fresh);
+    const sent = await tg('sendMessage', { chat_id: chatId, text: screen.text, reply_markup: screen.keyboard });
+    fresh.messageId = sent && sent.result ? sent.result.message_id : null;
+    return;
+  }
   return say(chatId, 'Send a link, or use /help for the commands.');
 }
 
