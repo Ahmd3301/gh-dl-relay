@@ -16,6 +16,21 @@ const REFRESH = '🔄 Refresh';
 
 const sessions = new Map();
 
+// How many segments the downloader fetches at once. The tool's own default is
+// one; a runner has the bandwidth for many more.
+let threadCount = 16;
+
+export function setThreadCount(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < 1 || number > 64) return threadCount;
+  threadCount = Math.round(number);
+  return threadCount;
+}
+
+export function getThreadCount() {
+  return threadCount;
+}
+
 // The three steps that are answered by typing. A pasted line can answer any
 // of them, so the flow asks only for the ones still open, in this order.
 export const STEP_ORDER = ['ua', 'referer', 'key'];
@@ -498,7 +513,7 @@ export function buildArgs(s) {
   args.push('-M', `format=mp4:skip_sub=${skipSub}`);
   // Segments are fetched in parallel: the tool's default is one at a time,
   // which leaves the runner's bandwidth unused.
-  args.push('--thread-count', '16');
+  args.push('--thread-count', String(threadCount));
   const quality = s.qualities[s.selectedQuality];
   if (quality && quality.height) args.push('-sv', `res=${quality.height}`);
   if (sub && sub.lang) args.push('-ss', `lang=${sub.lang}`);
