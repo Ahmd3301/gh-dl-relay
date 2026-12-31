@@ -56,17 +56,16 @@ const server = createServer((req, res) => {
         stop_requested: state.stopRequested,
       });
     }
-    return send(res, 404, { ok: false, error: 'not_found' });
-  }
-
-  // Telegram side: what the local Bot API server setup found, and a way to
-  // repeat the big-file test on demand.
-  if (req.method === 'GET' && url.pathname === '/tg/status') {
-    try {
-      return send(res, 200, JSON.parse(readFileSync(TG_STATUS, 'utf8')));
-    } catch {
-      return send(res, 200, { ok: false, stage: 'none', error: 'no telegram status yet' });
+    // Telegram side: what the local Bot API server setup found.
+    if (url.pathname === '/tg/status') {
+      try {
+        return send(res, 200, JSON.parse(readFileSync(TG_STATUS, 'utf8')));
+      } catch {
+        return send(res, 200, { ok: false, stage: 'none', error: 'no telegram status yet' });
+      }
     }
+
+    return send(res, 404, { ok: false, error: 'not_found' });
   }
 
   if (req.method === 'POST' && url.pathname === '/tg/test') {
