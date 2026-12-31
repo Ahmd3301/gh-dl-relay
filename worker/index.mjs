@@ -193,6 +193,55 @@ async function stopRun(env, cfg) {
   };
 }
 
+// ---- Exactly-once updates -------------------------------------------------
+//
+// The bot can be delivered the same update twice: once by Telegram's own
+// server, once by the local Bot API server inside the runner. KV is
+// eventually consistent, so a read there can miss a write from the other
+// delivery and the message gets answered twice. A Durable Object is the one
+// place that serialises the claim, so an update is handled exactly once.
+
+export class Dedupe {
+  constructor(state) {
+    this.storage = state.storage;
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const key = url.searchParams.get('key') || '';
+    const ttl = Number(url.searchParams.get('ttl') || 900) * 1000;
+    if (!key) return json(400, { error: 'key_required' });
+    const now = Date.now();
+    const seen = await this.storage.get(key);
+    if (seen && now - Number(seen) < ttl) return json(200, { duplicate: true });
+    await this.storage.put(key, now);
+    if (!(await this.storage.getAlarm())) await this.storage.setAlarm(now + ttl);
+    return json(200, { duplicate: false });
+  }
+
+  async alarm() {
+    const now = Date.now();
+    for (const [key, value] of await this.storage.list()) {
+      if (now - Number(value) > 900000) await this.storage.delete(key);
+    }
+    if ((await this.storage.list({ limit: 1 })).size > 0) await this.storage.setAlarm(now + 900000);
+  }
+}
+
+async function claimUpdate(env, updateId) {
+  if (!env.DEDUPE) return true;
+  try {
+    const stub = env.DEDUPE.get(env.DEDUPE.idFromName('updates'));
+    const response = await stub.fetch(`https://dedupe.invalid/?key=${encodeURIComponent(String(updateId))}`);
+    const data = await response.json();
+    return !data.duplicate;
+  } catch (error) {
+    // A duplicate reply is better than a command that never answers.
+    console.log(`dedupe claim failed: ${String(error.message || error)}`);
+    return true;
+  }
+}
+
 // ---- Telegram -------------------------------------------------------------
 
 async function tgCall(env, method, payload) {
@@ -413,15 +462,10 @@ async function handleMessage(env, ctx, message) {
 }
 
 async function handleUpdate(env, ctx, update) {
-  // Telegram retries a webhook it thinks failed; drop repeats of the same update.
-  const key = `seen:${update.update_id}`;
-  if (await kvGet(env, key)) return;
-  await kvPut(env, key, '1');
-  try {
-    await env.BOT.put(key, '1', { expirationTtl: 600 });
-  } catch {
-    // KV without TTL support is not fatal: the plain put above still dedupes.
-  }
+  // Telegram retries a webhook it thinks failed, and the local Bot API server
+  // in the runner may deliver the same update as Telegram's own server. Both
+  // collapse into one handling here.
+  if (!(await claimUpdate(env, update.update_id))) return undefined;
 
   if (update.message) return handleMessage(env, ctx, update.message);
   if (update.callback_query) return handleCallback(env, ctx, update.callback_query);
