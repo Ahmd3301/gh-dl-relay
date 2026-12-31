@@ -105,6 +105,11 @@ export default {
           signal: AbortSignal.timeout(8000),
         });
         const body = await response.text();
+        // A Cloudflare edge error (tunnel down) comes back as a 5xx response,
+        // not a thrown error, so say plainly that the runner is not there.
+        if (response.status >= 500) {
+          return json(502, { ok: false, error: 'runner_unreachable', upstream_status: response.status });
+        }
         return new Response(body, {
           status: response.status,
           headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
