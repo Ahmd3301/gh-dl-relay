@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 # One relay at a time. A start while a run is live is refused by the
 # Worker before it ever reaches GitHub; this is the second line of defence.
@@ -82,6 +83,10 @@ jobs:
           TUNNEL_TOKEN: ${{ secrets.TUNNEL_TOKEN }}
           NAMED_TUNNEL_URL: ${{ vars.NAMED_TUNNEL_URL || 'https://dl-run.binlab.qzz.io' }}
           FRONT_URL: ${{ vars.FRONT_URL || 'https://dl.binlab.qzz.io' }}
+          # The runner answers the GitHub usage button itself, so it reads its
+          # own run list with the workflow token.
+          GH_RUNNER_TOKEN: ${{ github.token }}
+          GH_REPO_FULL: ${{ github.repository }}
           # 5.5 hours, counted from START_EPOCH in the first step.
           RUNTIME_SECONDS: '19800'
         run: |
