@@ -1,0 +1,43 @@
+name: EG proxy test
+
+# Standalone manual test: tries free Egyptian proxies against a URL and
+# prints the final effective URL for each. Independent of the DL relay:
+# no checkout, no secrets, no tunnel, nothing shared with the relay run.
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: URL to test through each Egyptian proxy
+        required: true
+        type: string
+
+permissions:
+  contents: none
+
+jobs:
+  test:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - name: Try Egyptian proxies
+        shell: bash
+        env:
+          TARGET_URL: ${{ inputs.url }}
+        run: |
+          set -u
+          for P in \
+            84.36.141.180:1981 \
+            45.240.232.62:8080 \
+            41.196.72.198:8080 \
+            41.33.203.115:1981 \
+            41.65.71.151:1981 \
+            197.164.101.10:1981 \
+            156.200.110.114:1981 \
+            41.196.16.228:1981 \
+            41.33.89.100:1981 \
+            197.164.101.13:1981
+          do
+            echo "== $P"
+            curl -Ls -m 20 -x "http://$P" -o /dev/null \
+              -w '%{http_code} %{url_effective}\n' "$TARGET_URL" || echo FAIL
+          done
