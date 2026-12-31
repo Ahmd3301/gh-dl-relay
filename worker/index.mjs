@@ -8,6 +8,10 @@
 //   GET  /bot/config  bot token + api_id/api_hash for the runner (relay key)
 //   POST /tg/webhook  Telegram updates (secret token header)
 //
+// Telegram delivers updates here and nowhere else: the local Bot API server in
+// the runner never registers a webhook and never polls, it only sends files.
+// That keeps one update path, so one message produces one answer.
+//
 // No secret is in this file. The GitHub token, control key, relay key and the
 // Telegram bot settings live in Worker secrets and in the BOT KV namespace.
 
@@ -54,7 +58,7 @@ function config(env) {
   };
 }
 
-// ---- KV helpers -----------------------------------------------------------
+// ---- KV -------------------------------------------------------------------
 
 async function kvGet(env, key, fallback = null) {
   if (!env.BOT) return fallback;
@@ -69,12 +73,6 @@ async function kvGet(env, key, fallback = null) {
 async function kvPut(env, key, value) {
   if (!env.BOT) throw new Error('BOT KV namespace is not bound');
   await env.BOT.put(key, String(value));
-}
-
-function randomHex(bytes = 24) {
-  const buf = new Uint8Array(bytes);
-  crypto.getRandomValues(buf);
-  return [...buf].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 // ---- GitHub ---------------------------------------------------------------
@@ -99,8 +97,7 @@ async function listRuns(env, cfg) {
     const detail = await response.text();
     throw new Error(`github runs list failed: ${response.status} ${detail.slice(0, 200)}`);
   }
-  const data = await response.json();
-  return data.workflow_runs || [];
+  return (await response.json()).workflow_runs || [];
 }
 
 async function getRun(env, cfg, runId) {
@@ -177,8 +174,8 @@ async function stopRun(env, cfg) {
     await gh(env, `/repos/${cfg.owner}/${cfg.repo}/actions/runs/${target.id}/cancel`, { method: 'POST' });
   }
   let latest = target;
-  for (let attempt = 0; attempt < 10; attempt += 1) {
-    await sleep(2000);
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    await sleep(1500);
     const run = await getRun(env, cfg, target.id);
     if (run) latest = run;
     if (run && run.status === 'completed') break;
@@ -191,55 +188,6 @@ async function stopRun(env, cfg) {
     runner,
     note: latest.status === 'completed' ? undefined : 'still finishing; check /status',
   };
-}
-
-// ---- Exactly-once updates -------------------------------------------------
-//
-// The bot can be delivered the same update twice: once by Telegram's own
-// server, once by the local Bot API server inside the runner. KV is
-// eventually consistent, so a read there can miss a write from the other
-// delivery and the message gets answered twice. A Durable Object is the one
-// place that serialises the claim, so an update is handled exactly once.
-
-export class Dedupe {
-  constructor(state) {
-    this.storage = state.storage;
-  }
-
-  async fetch(request) {
-    const url = new URL(request.url);
-    const key = url.searchParams.get('key') || '';
-    const ttl = Number(url.searchParams.get('ttl') || 900) * 1000;
-    if (!key) return json(400, { error: 'key_required' });
-    const now = Date.now();
-    const seen = await this.storage.get(key);
-    if (seen && now - Number(seen) < ttl) return json(200, { duplicate: true });
-    await this.storage.put(key, now);
-    if (!(await this.storage.getAlarm())) await this.storage.setAlarm(now + ttl);
-    return json(200, { duplicate: false });
-  }
-
-  async alarm() {
-    const now = Date.now();
-    for (const [key, value] of await this.storage.list()) {
-      if (now - Number(value) > 900000) await this.storage.delete(key);
-    }
-    if ((await this.storage.list({ limit: 1 })).size > 0) await this.storage.setAlarm(now + 900000);
-  }
-}
-
-async function claimUpdate(env, updateId) {
-  if (!env.DEDUPE) return true;
-  try {
-    const stub = env.DEDUPE.get(env.DEDUPE.idFromName('updates'));
-    const response = await stub.fetch(`https://dedupe.invalid/?key=${encodeURIComponent(String(updateId))}`);
-    const data = await response.json();
-    return !data.duplicate;
-  } catch (error) {
-    // A duplicate reply is better than a command that never answers.
-    console.log(`dedupe claim failed: ${String(error.message || error)}`);
-    return true;
-  }
 }
 
 // ---- Telegram -------------------------------------------------------------
@@ -296,16 +244,23 @@ async function claimOwner(env, chatId) {
   return String(chatId);
 }
 
-async function waitForReady(env, cfg, chatId, runId) {
-  for (let attempt = 0; attempt < 14; attempt += 1) {
-    const health = await runnerHealth(cfg);
-    if (health && health.ok) {
-      await send(env, chatId, `GitHub workerd relay ready.\nRun ${runId}`);
-      return;
+async function githubUsage(env, cfg) {
+  const monthStart = new Date();
+  monthStart.setUTCDate(1);
+  monthStart.setUTCHours(0, 0, 0, 0);
+  const response = await gh(env, `/repos/${cfg.owner}/${cfg.repo}/actions/runs?per_page=100`);
+  if (!response.ok) return `GitHub usage: could not read runs (${response.status}).`;
+  const runs = (await response.json()).workflow_runs || [];
+  let seconds = 0;
+  let counted = 0;
+  for (const run of runs) {
+    if (new Date(run.created_at) < monthStart) continue;
+    counted += 1;
+    if (run.status === 'completed') {
+      seconds += Math.max(0, (new Date(run.updated_at) - new Date(run.created_at)) / 1000);
     }
-    await sleep(2000);
   }
-  await send(env, chatId, `GitHub workerd relay is still starting (run ${runId}). It did not answer within 30 seconds; open the run to see why.`);
+  return `GitHub usage this month\nRuns: ${counted}\nRunner minutes used: about ${Math.round(seconds / 60)} of 2000 on the free plan`;
 }
 
 async function handleOnGithub(env, ctx, chatId) {
@@ -321,7 +276,17 @@ async function handleOnGithub(env, ctx, chatId) {
   }
   const runId = result.run ? result.run.id : 'unknown';
   await send(env, chatId, `Starting GitHub workerd relay (run ${runId})…`);
-  ctx.waitUntil(waitForReady(env, cfg, chatId, runId));
+  ctx.waitUntil((async () => {
+    for (let attempt = 0; attempt < 14; attempt += 1) {
+      const health = await runnerHealth(cfg);
+      if (health && health.ok) {
+        await send(env, chatId, `GitHub workerd relay ready.\nRun ${runId}`);
+        return;
+      }
+      await sleep(2000);
+    }
+    await send(env, chatId, `GitHub workerd relay is still starting (run ${runId}). It did not answer within 30 seconds; open the run to see why.`);
+  })());
 }
 
 async function handleOffGithub(env, ctx, chatId) {
@@ -369,26 +334,6 @@ async function handleTestFile(env, ctx, chatId) {
       await send(env, chatId, `Test file failed: ${String(error.message || error)}.`);
     }
   })());
-}
-
-async function githubUsage(env, cfg) {
-  const monthStart = new Date();
-  monthStart.setUTCDate(1);
-  monthStart.setUTCHours(0, 0, 0, 0);
-  const response = await gh(env, `/repos/${cfg.owner}/${cfg.repo}/actions/runs?per_page=100`);
-  if (!response.ok) return `GitHub usage: could not read runs (${response.status}).`;
-  const runs = (await response.json()).workflow_runs || [];
-  let seconds = 0;
-  let counted = 0;
-  for (const run of runs) {
-    if (new Date(run.created_at) < monthStart) continue;
-    counted += 1;
-    if (run.status === 'completed') {
-      seconds += Math.max(0, (new Date(run.updated_at) - new Date(run.created_at)) / 1000);
-    }
-  }
-  const minutes = Math.round(seconds / 60);
-  return `GitHub usage this month\nRuns: ${counted}\nRunner minutes used: about ${minutes} of 2000 on the free plan`;
 }
 
 async function handleCallback(env, ctx, query) {
@@ -461,17 +406,6 @@ async function handleMessage(env, ctx, message) {
   await send(env, chatId, 'Send a link, or use /help for the commands.');
 }
 
-async function handleUpdate(env, ctx, update) {
-  // Telegram retries a webhook it thinks failed, and the local Bot API server
-  // in the runner may deliver the same update as Telegram's own server. Both
-  // collapse into one handling here.
-  if (!(await claimUpdate(env, update.update_id))) return undefined;
-
-  if (update.message) return handleMessage(env, ctx, update.message);
-  if (update.callback_query) return handleCallback(env, ctx, update.callback_query);
-  return undefined;
-}
-
 // ---- HTTP -----------------------------------------------------------------
 
 export default {
@@ -489,24 +423,28 @@ export default {
       });
     }
 
-    if (route === '/health' && request.method === 'GET') {
-      const health = await runnerHealth(cfg);
-      if (!health.ok) return json(502, health);
-      return json(200, health);
-    }
-
     if (route === '/tg/webhook' && request.method === 'POST') {
       const expected = await kvGet(env, 'webhook_secret');
       const provided = request.headers.get('x-telegram-bot-api-secret-token') || '';
       if (!expected || !keyMatches(expected, provided)) return json(401, { ok: false, error: 'unauthorized' });
       const update = await request.json().catch(() => null);
       if (!update) return json(400, { ok: false, error: 'bad_json' });
-      try {
-        await handleUpdate(env, ctx, update);
-      } catch (error) {
-        console.log(`update ${update.update_id} failed: ${String(error.message || error)}`);
-      }
+      // Answer Telegram at once and do the slow work (starting a run, waiting
+      // for the tunnel) after the acknowledgement, so Telegram never retries
+      // and never sends the same update a second time.
+      const work = update.message
+        ? handleMessage(env, ctx, update.message)
+        : update.callback_query
+          ? handleCallback(env, ctx, update.callback_query)
+          : Promise.resolve();
+      ctx.waitUntil(work.catch((error) => console.log(`update ${update.update_id} failed: ${String(error.message || error)}`)));
       return json(200, { ok: true });
+    }
+
+    if (route === '/health' && request.method === 'GET') {
+      const health = await runnerHealth(cfg);
+      if (!health.ok) return json(502, health);
+      return json(200, health);
     }
 
     // The runner reads the bot settings it needs from here, over the tunnel.
@@ -541,19 +479,14 @@ export default {
           last: summarize(runs[0] || null),
         });
       }
-
       if (route === '/start') {
         if (request.method !== 'POST') return json(405, { ok: false, error: 'use_post' });
-        const result = await startRun(env, cfg);
-        return json(200, { ok: true, ...result });
+        return json(200, { ok: true, ...(await startRun(env, cfg)) });
       }
-
       if (route === '/stop') {
         if (request.method !== 'POST') return json(405, { ok: false, error: 'use_post' });
-        const result = await stopRun(env, cfg);
-        return json(200, { ok: true, ...result });
+        return json(200, { ok: true, ...(await stopRun(env, cfg)) });
       }
-
       return json(404, { ok: false, error: 'not_found' });
     } catch (error) {
       return json(500, { ok: false, error: 'internal', detail: String(error.message || error) });
