@@ -172,14 +172,22 @@ async function editScreen(chatId, query, text, keyboard) {
 
 async function paintScreen(s) {
   const screen = screenFor(s);
-  if (!s.messageId) return;
-  await tg('editMessageText', {
+  const payload = {
     chat_id: s.chatId,
-    message_id: s.messageId,
     text: screen.text,
     disable_web_page_preview: true,
     reply_markup: screen.keyboard,
-  });
+  };
+  if (s.messageId) {
+    const edited = await tg('editMessageText', { ...payload, message_id: s.messageId });
+    if (edited && edited.ok) return edited;
+    // The edit failed (the message was deleted, or Telegram refused it). Send
+    // the screen instead of staying silent, and follow the new message.
+    console.error(`screen edit failed: ${(edited && edited.description) || 'unknown'}`);
+  }
+  const sent = await tg('sendMessage', payload);
+  if (sent && sent.result) s.messageId = sent.result.message_id;
+  return sent;
 }
 
 async function handleFlowCallback(chatId, query, data) {
@@ -313,20 +321,20 @@ async function runTheDownload(s) {
   await tg('editMessageText', { chat_id: s.chatId, message_id: s.messageId, text: flowProgress('Uploading', 0) });
   lastEdit = 0;
   let uploaded = null;
+  const thumb = await makeThumbnail(result.file.path);
   try {
-    uploaded = await uploadVideo(s.chatId, result.file.path, (sent, total) => paint('Uploading', (sent / total) * 100));
+    uploaded = await uploadVideo(s.chatId, result.file.path, (sent, total) => paint('Uploading', (sent / total) * 100), thumb);
   } catch (error) {
     uploaded = { ok: false, description: String(error.message || error) };
   }
   if (uploaded && uploaded.ok) {
-    await tg('editMessageText', {
-      chat_id: s.chatId, message_id: s.messageId,
-      text: `${flowProgress('Uploading', 100)}\n${formatBytes(result.file.size)} sent.`,
-    });
+    // The video replaces the progress message: no leftover "Uploading" line
+    // behind it.
+    await tg('deleteMessage', { chat_id: s.chatId, message_id: s.messageId });
   } else {
     await tg('editMessageText', {
       chat_id: s.chatId, message_id: s.messageId,
-      text: `Upload failed after ${formatBytes(result.file.size)}.\n---\n${(uploaded && uploaded.description) || 'unknown error'}`.slice(0, 400),
+      text: `Upload failed after ${formatBytes(result.file.size)} (${result.file.size} bytes).\n---\n${(uploaded && uploaded.description) || 'unknown error'}`.slice(0, 400),
     });
   }
   sessions_delete(s.chatId);
@@ -387,7 +395,7 @@ async function handleMessage(message) {
     await say(chatId, `Sending a ${sizeMb} MB test file through the local Bot API server…`);
     const result = await runTestFile(chatId, sizeMb);
     return say(chatId, result.ok
-      ? `Test file sent: ${result.bytes} bytes, Telegram message ${result.message_id}, ${result.seconds}s.`
+      ? `Test file sent: ${result.bytes} bytes (${formatBytes(result.bytes)}), Telegram message ${result.message_id}, ${result.seconds}s.`
       : `Test file failed: ${result.error || 'unknown error'}.`);
   }
   if (DOWNLOAD_RE.test(text)) {
@@ -673,7 +681,30 @@ function newestFile(dir) {
   }
 }
 
-async function uploadVideo(chatId, filePath, onProgress) {
+function makeThumbnail(filePath) {
+  const thumb = `${filePath}.thumb.jpg`;
+  return new Promise((resolve) => {
+    const child = spawn('ffmpeg', ['-y', '-ss', '1', '-i', filePath, '-frames:v', '1', '-vf', 'scale=320:-2', thumb], { stdio: 'ignore' });
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      resolve(null);
+    }, 15000);
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      try {
+        resolve(code === 0 && statSync(thumb).size > 0 ? thumb : null);
+      } catch {
+        resolve(null);
+      }
+    });
+    child.on('error', () => {
+      clearTimeout(timer);
+      resolve(null);
+    });
+  });
+}
+
+async function uploadVideo(chatId, filePath, onProgress, thumbPath) {
   const config = await botConfig();
   const boundary = `----dlrelay${Math.random().toString(16).slice(2)}`;
   const size = statSync(filePath).size;
@@ -683,8 +714,12 @@ async function uploadVideo(chatId, filePath, onProgress) {
     `--${boundary}\r\nContent-Disposition: form-data; name="supports_streaming"\r\n\r\ntrue\r\n` +
     `--${boundary}\r\nContent-Disposition: form-data; name="video"; filename="${name}"\r\nContent-Type: video/mp4\r\n\r\n`,
   );
+  const thumbHead = thumbPath
+    ? Buffer.from(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="thumbnail"; filename="thumb.jpg"\r\nContent-Type: image/jpeg\r\n\r\n`)
+    : Buffer.alloc(0);
+  const thumbBody = thumbPath ? readFileSync(thumbPath) : Buffer.alloc(0);
   const tail = Buffer.from(`\r\n--${boundary}--\r\n`);
-  const total = head.length + size + tail.length;
+  const total = head.length + size + thumbHead.length + thumbBody.length + tail.length;
   let sent = 0;
   const stream = new ReadableStream({
     start(controller) {
@@ -697,6 +732,11 @@ async function uploadVideo(chatId, filePath, onProgress) {
         onProgress(sent, total);
       });
       reader.on('end', () => {
+        if (thumbPath) {
+          controller.enqueue(thumbHead);
+          controller.enqueue(thumbBody);
+          sent += thumbHead.length + thumbBody.length;
+        }
         controller.enqueue(tail);
         sent += tail.length;
         controller.close();
