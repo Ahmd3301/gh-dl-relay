@@ -1009,28 +1009,41 @@ async function makeThumbnail(filePath, duration) {
   return grabFrame(filePath, 1, thumb);
 }
 
-// The local Bot API server reads the file from disk itself when it is handed a
-// file:// URI, so node neither reads the file nor holds it in memory: the
-// bytes go from disk to Telegram once, not twice.
+// The local Bot API server reads the file from disk itself when a form field
+// carries its path instead of file bytes, so node neither reads the file nor
+// holds it in memory: the bytes go from disk to Telegram once, not twice.
 async function uploadVideo(chatId, filePath, onProgress, thumbPath, media) {
   const config = await botConfig();
-  const payload = {
-    chat_id: chatId,
-    video: `file://${filePath}`,
-    supports_streaming: true,
+  const send = async (videoValue, thumbValue) => {
+    const boundary = `----dlrelay${Math.random().toString(16).slice(2)}`;
+    const fields = { chat_id: String(chatId), supports_streaming: 'true', video: videoValue };
+    if (media && media.duration) {
+      fields.duration = String(media.duration);
+      fields.width = String(media.width);
+      fields.height = String(media.height);
+    }
+    if (thumbValue) fields.thumbnail = thumbValue;
+    let body = '';
+    for (const [name, value] of Object.entries(fields)) {
+      body += `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`;
+    }
+    body += `--${boundary}--\r\n`;
+    const response = await fetch(`http://127.0.0.1:${TG_PORT}/bot${config.token}/sendVideo`, {
+      method: 'POST',
+      headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
+      body,
+    });
+    return response.json();
   };
-  if (media && media.duration) {
-    payload.duration = media.duration;
-    payload.width = media.width;
-    payload.height = media.height;
+  const asUri = await send(`file://${filePath}`, thumbPath ? `file://${thumbPath}` : null);
+  if (asUri && asUri.ok) return asUri;
+  // Some builds want the bare path in the field rather than a file URI.
+  if (asUri && /protocol|file|path/i.test(String(asUri.description || ''))) {
+    const asPath = await send(filePath, thumbPath || null);
+    if (asPath && asPath.ok) return asPath;
+    return asPath;
   }
-  if (thumbPath) payload.thumbnail = `file://${thumbPath}`;
-  const response = await fetch(`http://127.0.0.1:${TG_PORT}/bot${config.token}/sendVideo`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  return response.json();
+  return asUri;
 }
 
 async function downloadFlow(chatId, url) {
