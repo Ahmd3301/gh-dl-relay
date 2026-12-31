@@ -25,19 +25,48 @@ jobs:
           TARGET_URL: ${{ inputs.url }}
         run: |
           set -u
-          for P in \
-            84.36.141.180:1981 \
-            45.240.232.62:8080 \
-            41.196.72.198:8080 \
-            41.33.203.115:1981 \
-            41.65.71.151:1981 \
-            197.164.101.10:1981 \
-            156.200.110.114:1981 \
-            41.196.16.228:1981 \
-            41.33.89.100:1981 \
-            197.164.101.13:1981
-          do
-            echo "== $P"
-            curl -Ls -m 20 -x "http://$P" -o /dev/null \
-              -w '%{http_code} %{url_effective}\n' "$TARGET_URL" || echo FAIL
-          done
+          # Fresh list first, then known Egyptian proxies from public lists.
+          {
+            curl -fsS -m 20 'https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=text&country=eg' || true
+            cat <<'LIST'
+          http://41.65.71.151:1981
+          http://41.33.203.115:1981
+          http://41.33.203.115:1982
+          http://41.65.71.132:1976
+          http://41.65.71.132:1981
+          http://62.193.108.141:1976
+          http://62.193.108.141:1981
+          http://41.33.172.171:8080
+          http://41.65.67.165:1976
+          http://154.236.177.117:1981
+          http://213.131.85.28:1976
+          http://217.52.247.73:1976
+          http://217.52.247.73:1981
+          http://41.178.6.36:3130
+          http://154.236.179.226:1975
+          http://41.65.103.168:8080
+          http://41.65.236.46:1976
+          http://154.236.177.104:1976
+          http://41.33.60.42:8081
+          http://41.33.66.228:1976
+          http://41.33.44.155:1976
+          http://41.33.89.100:1976
+          http://84.36.141.180:1976
+          http://197.164.101.14:1976
+          http://197.164.101.14:1981
+          http://197.164.101.11:1976
+          http://197.164.101.10:1976
+          http://41.196.16.228:1976
+          http://41.128.72.196:1976
+          http://41.65.55.27:1981
+          LIST
+          } | sed 's#^https\?://##' | sort -u > /tmp/proxies.txt
+          echo "proxies to try: $(wc -l < /tmp/proxies.txt)"
+          try_one() {
+            P="$1"
+            OUT="$(curl -Ls -m 15 -x "http://$P" -o /dev/null -w '%{http_code} %{url_effective}' "$TARGET_URL" 2>/dev/null || echo FAIL)"
+            echo "$P -> $OUT"
+          }
+          export TARGET_URL
+          export -f try_one
+          xargs -a /tmp/proxies.txt -P 10 -I{} bash -c 'try_one "$@"' _ {} | sort
