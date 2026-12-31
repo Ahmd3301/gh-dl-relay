@@ -506,6 +506,32 @@ function shellQuote(value) {
   return `'${String(value).replace(/'/g, "'\\''")}'`;
 }
 
+// How many bytes the downloader has written so far, counted on disk. This is
+// the fallback when its own byte count cannot be read off the screen, and it
+// is just as real: it is what has actually arrived.
+function bytesOnDisk(dir) {
+  let total = 0;
+  const walk = (path) => {
+    let entries;
+    try {
+      entries = readdirSync(path, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = `${path}/${entry.name}`;
+      try {
+        if (entry.isDirectory()) walk(full);
+        else total += statSync(full).size;
+      } catch {
+        // a file being written right now can vanish between readdir and stat
+      }
+    }
+  };
+  walk(dir);
+  return total;
+}
+
 export function runDownload(s, workdir, onProgress) {
   mkdirSync(workdir, { recursive: true });
   const { args } = buildArgs(s);
@@ -517,12 +543,24 @@ export function runDownload(s, workdir, onProgress) {
     const screen = createScreen();
     let tail = '';
     let lastStatus = '';
+    let lastSample = { at: Date.now(), bytes: 0 };
     const push = (chunk) => {
       const text = chunk.toString();
       screen.feed(text);
       tail = (tail + text.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '')).slice(-1600);
       const status = readStatus(screen.text());
       if (!status) return;
+      const onDisk = bytesOnDisk(workdir);
+      const now = Date.now();
+      const elapsed = (now - lastSample.at) / 1000;
+      if (elapsed >= 1) {
+        if (!status.speed) status.speed = Math.max(0, Math.round((onDisk - lastSample.bytes) / elapsed));
+        lastSample = { at: now, bytes: onDisk };
+      }
+      if (!status.done) {
+        status.done = onDisk;
+        if (status.pct > 0) status.total = Math.round((onDisk * 100) / status.pct);
+      }
       const stamp = [status.stage, status.pct, status.done, status.total, status.speed].join('|');
       if (stamp === lastStatus) return;
       lastStatus = stamp;
@@ -532,9 +570,9 @@ export function runDownload(s, workdir, onProgress) {
     child.stderr.on('data', push);
     child.on('close', (code) => {
       const file = newestFile(workdir);
-      resolve({ code, file, tail });
+      resolve({ code, file, tail, screen: screen.text() });
     });
-    child.on('error', (error) => resolve({ code: -1, file: null, tail: String(error.message || error) }));
+    child.on('error', (error) => resolve({ code: -1, file: null, tail: String(error.message || error), screen: '' }));
   });
 }
 
