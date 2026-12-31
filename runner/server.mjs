@@ -92,7 +92,7 @@ const USAGE_KEYBOARD = {
   ],
 };
 
-const WELCOME = 'S Downloader Bot.\nSend the link or URL\nMPD###Key:KID';
+const WELCOME = 'S Downloader Bot.\n\u00a9 BIN LAB 2026 \u2022 TestTestTestTest';
 
 const HELP = [
   'Commands',
@@ -129,12 +129,16 @@ async function githubUsage() {
   }
 }
 
-function runTestFile(chatId) {
+async function runTestFile(chatId) {
+  // The script needs the bot token in its environment: the control server is
+  // the only place that has it, and it must never appear on a command line.
+  const config = await botConfig();
+  if (!config.token) return { ok: false, error: 'no bot token in the Worker config' };
   return new Promise((resolve) => {
     execFile(
       'bash',
       [join(WORKDIR, 'runner', 'tg-test.sh'), '', String(chatId)],
-      { env: { ...process.env }, timeout: 600000 },
+      { env: { ...process.env, TG_TOKEN: config.token }, timeout: 600000 },
       (error, stdout, stderr) => {
         if (error) return resolve({ ok: false, error: String(stderr || error.message).slice(0, 400) });
         try {
