@@ -274,7 +274,10 @@ export function buildArgs(s) {
   if (s.referer) args.push('-H', `Referer: ${s.referer}`);
   if (s.key) args.push('--key', s.key);
   const audio = s.audio[s.selectedAudio];
-  if (audio && audio.lang) args.push('--audio-language', audio.lang);
+  // This build of N_m3u8DL-RE has no --audio-language; audio is chosen with
+  // -sa, the same way video and subtitles are. Passing the other spelling
+  // made it print its usage and exit without downloading anything.
+  if (audio && audio.lang) args.push('-sa', `lang=${audio.lang}`);
   const sub = s.selectedSubs === null ? null : s.subs[s.selectedSubs];
   args.push('--sub-format', 'SRT');
   const skipSub = !sub;
