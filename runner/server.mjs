@@ -402,6 +402,13 @@ async function runTheDownload(s) {
   };
   await paint(true);
   const result = await runDownload(s, workdir, onStage);
+  // The last figures the tool drew can be a few seconds behind the end of the
+  // download, so the stage that just finished is closed at 100% before the
+  // upload block appears.
+  if (lastStage && state[lastStage]) {
+    state[lastStage].pct = 100;
+    await paint(true);
+  }
   s.lastDetail = detailLines(result.tail);
   lastDetails.set(String(s.chatId), s.lastDetail);
   if (!result.file) {
@@ -446,6 +453,12 @@ async function runTheDownload(s) {
     }, thumb, media);
   } catch (error) {
     uploaded = { ok: false, description: String(error.message || error) };
+  }
+  if (state.upload) {
+    state.upload.done = result.file.size;
+    state.upload.total = result.file.size;
+    state.upload.pct = 100;
+    await paint(true);
   }
   lastUpload.ok = Boolean(uploaded && uploaded.ok);
   lastUpload.description = (uploaded && uploaded.description) || null;
