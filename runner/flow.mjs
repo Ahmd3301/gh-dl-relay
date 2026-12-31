@@ -199,6 +199,153 @@ function screenFor(s) {
   return { text: 'Send a link to start.', keyboard: { inline_keyboard: [] } };
 }
 
+// ---- the progress display --------------------------------------------------
+
+function unitSize(bytes) {
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let value = Math.max(0, Number(bytes) || 0);
+  let index = 0;
+  while (value >= 1024 && index < units.length - 1) {
+    value /= 1024;
+    index += 1;
+  }
+  return [value, units[index]];
+}
+
+function sizeText(bytes) {
+  const [value, unit] = unitSize(bytes);
+  return `${value.toFixed(unit === 'B' || unit === 'KB' ? 0 : 1)}${unit}`;
+}
+
+// "62/80MB" when both sides share a unit, otherwise each side keeps its own.
+function sizePair(done, total) {
+  if (!done && !total) return '';
+  if (!total) return sizeText(done);
+  const [doneValue, doneUnit] = unitSize(done);
+  const [totalValue, totalUnit] = unitSize(total);
+  const round = (value, unit) => value.toFixed(unit === 'B' || unit === 'KB' ? 0 : (value < 10 ? 1 : 0));
+  if (doneUnit === totalUnit) return `${round(doneValue, doneUnit)}/${round(totalValue, totalUnit)}${totalUnit}`;
+  return `${sizeText(done)}/${sizeText(total)}`;
+}
+
+const STAGE_LABEL = {
+  video: 'Downloading Video',
+  audio: 'Downloading Audio',
+  subs: 'Downloading Subtitles',
+  upload: 'Uploading',
+};
+const STAGE_ORDER = ['video', 'audio', 'subs', 'upload'];
+
+// The three stages share one message: each block stays behind at its last
+// figure while the next one runs, and a stage that never ran is left out
+// instead of being shown at zero.
+export function progressBlocks(state) {
+  const blocks = [];
+  for (const stage of STAGE_ORDER) {
+    const entry = state[stage];
+    if (!entry) continue;
+    const pct = Math.max(0, Math.min(100, Math.round(Number(entry.pct) || 0)));
+    const parts = [`${pct}%`];
+    const pair = sizePair(entry.done, entry.total);
+    if (pair) parts.push(pair);
+    if (entry.speed) parts.push(`${stage === 'upload' ? 'up' : 'down'} ${sizeText(entry.speed)}/s`);
+    blocks.push(`${STAGE_LABEL[stage]} ---\n[${bar(pct)}] ${parts.join(' • ')}\n---`);
+  }
+  return blocks.length ? blocks.join('\n\n') : 'Working…';
+}
+
+// ---- reading the downloader's screen ---------------------------------------
+
+// N_m3u8DL-RE draws its progress only when it is attached to a terminal, and
+// it draws by moving the cursor, so what arrives is a stream of fragments.
+// This rebuilds the screen, which is how the real percentage, byte count and
+// speed are read. The pty is given 200 columns so nothing wraps.
+function createScreen(rows = 30, cols = 200) {
+  const blank = () => ' '.repeat(cols).split('');
+  const buf = Array.from({ length: rows }, blank);
+  let row = 0;
+  let col = 0;
+  const scroll = () => {
+    buf.shift();
+    buf.push(blank());
+    row = rows - 1;
+  };
+  return {
+    feed(text) {
+      for (let i = 0; i < text.length; i += 1) {
+        const ch = text[i];
+        if (ch === '\u001b') {
+          const match = text.slice(i).match(/^\u001b\[([0-9;?]*)([A-Za-z])/);
+          if (!match) {
+            i += 1;
+            continue;
+          }
+          const params = match[1];
+          const code = match[2];
+          const n = Number((params.split(';')[0] || '1').replace('?', '')) || 1;
+          if (code === 'A') row -= n;
+          else if (code === 'B') row += n;
+          else if (code === 'C') col += n;
+          else if (code === 'D') col -= n;
+          else if (code === 'G') col = n - 1;
+          else if (code === 'K') {
+            if (params === '2') buf[Math.min(row, rows - 1)].fill(' ');
+            else for (let k = Math.max(0, col); k < cols; k += 1) buf[Math.min(row, rows - 1)][k] = ' ';
+          } else if (code === 'J' && params === '2') {
+            for (const line of buf) line.fill(' ');
+          }
+          if (row < 0) row = 0;
+          if (row >= rows) scroll();
+          i += match[0].length - 1;
+          continue;
+        }
+        if (ch === '\r') {
+          col = 0;
+          continue;
+        }
+        if (ch === '\n') {
+          row += 1;
+          if (row >= rows) scroll();
+          continue;
+        }
+        if (row < 0) row = 0;
+        if (row >= rows) scroll();
+        if (col >= 0 && col < cols) buf[row][col] = ch;
+        col += 1;
+      }
+    },
+    text() {
+      return buf.map((line) => line.join('').replace(/\s+$/, '')).join('\n');
+    },
+  };
+}
+
+const STATUS_LINE = /^(Vid|Aud|Sub)\b[^\n]*/gm;
+
+function toBytes(value, unit) {
+  const scale = { B: 1, KB: 1024, MB: 1024 ** 2, GB: 1024 ** 3, TB: 1024 ** 4 }[unit] || 1;
+  return Math.round(Number(value) * scale);
+}
+
+// What the tool's status line says right now, in the shape the display wants.
+function readStatus(text) {
+  const lines = [...text.matchAll(STATUS_LINE)];
+  if (!lines.length) return null;
+  const raw = lines[lines.length - 1][0];
+  const stage = { Vid: 'video', Aud: 'audio', Sub: 'subs' }[lines[lines.length - 1][1]];
+  const percent = raw.match(/([\d.]+)%/);
+  const size = raw.match(/([\d.]+)([KMGT]?B)\/([\d.]+)([KMGT]?B)/);
+  const speed = raw.match(/([\d.]+)([KMGT]?B)ps/);
+  if (!percent && !size) return null;
+  return {
+    stage,
+    pct: percent ? Number(percent[1]) : null,
+    done: size ? toBytes(size[1], size[2]) : null,
+    total: size ? toBytes(size[3], size[4]) : null,
+    speed: speed ? toBytes(speed[1], speed[2]) : null,
+  };
+}
+
 // ---- manifest reading ------------------------------------------------------
 
 // HLS writes some attributes unquoted (RESOLUTION=224x100, TYPE=AUDIO) and
@@ -353,22 +500,34 @@ export function buildArgs(s) {
   return { args, name };
 }
 
+function shellQuote(value) {
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
 export function runDownload(s, workdir, onProgress) {
   mkdirSync(workdir, { recursive: true });
   const { args } = buildArgs(s);
+  // A terminal is what makes the tool draw its progress at all, and stty sets
+  // that terminal's width so the status line stays on one row.
+  const command = `stty cols 200 rows 50; exec ${['N_m3u8DL-RE', ...args].map(shellQuote).join(' ')}`;
   return new Promise((resolve) => {
-    const child = spawn('N_m3u8DL-RE', args, { cwd: workdir, env: { ...process.env } });
+    const child = spawn('script', ['-qec', command, '/dev/null'], { cwd: workdir, env: { ...process.env } });
+    const screen = createScreen();
     let tail = '';
-    child.stdout.on('data', (chunk) => {
+    let lastStatus = '';
+    const push = (chunk) => {
       const text = chunk.toString();
-      tail = (tail + text).slice(-800);
-      for (const match of text.matchAll(/(\d+(?:\.\d+)?)%/g)) {
-        onProgress(Number(match[1]));
-      }
-    });
-    child.stderr.on('data', (chunk) => {
-      tail = (tail + chunk.toString()).slice(-800);
-    });
+      screen.feed(text);
+      tail = (tail + text.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '')).slice(-1600);
+      const status = readStatus(screen.text());
+      if (!status) return;
+      const stamp = [status.stage, status.pct, status.done, status.total, status.speed].join('|');
+      if (stamp === lastStatus) return;
+      lastStatus = stamp;
+      onProgress(status);
+    };
+    child.stdout.on('data', push);
+    child.stderr.on('data', push);
     child.on('close', (code) => {
       const file = newestFile(workdir);
       resolve({ code, file, tail });
