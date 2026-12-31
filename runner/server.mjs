@@ -6,7 +6,10 @@
 // only (start, health, clean stop).
 import { createServer } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import { writeFileSync, readFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
 
 const PORT = Number(process.env.PORT || 8080);
 const RELAY_KEY = process.env.RELAY_KEY || '';
@@ -14,6 +17,9 @@ const RUN_ID = process.env.GITHUB_RUN_ID || 'local';
 const START_EPOCH = Number(process.env.START_EPOCH || Math.floor(Date.now() / 1000));
 const RUNTIME_SECONDS = Number(process.env.RUNTIME_SECONDS || 19800);
 const STOP_FLAG = process.env.STOP_FLAG || '/tmp/dl-stop-requested';
+const TG_STATUS = process.env.TG_STATUS || '/tmp/tg-status.json';
+const FRONT_URL = String(process.env.FRONT_URL || '').replace(/\/+$/, '');
+const WORKDIR = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 function keyMatches(expected, actual) {
   if (!expected || !actual) return false;
@@ -51,6 +57,60 @@ const server = createServer((req, res) => {
       });
     }
     return send(res, 404, { ok: false, error: 'not_found' });
+  }
+
+  // Telegram side: what the local Bot API server setup found, and a way to
+  // repeat the big-file test on demand.
+  if (req.method === 'GET' && url.pathname === '/tg/status') {
+    try {
+      return send(res, 200, JSON.parse(readFileSync(TG_STATUS, 'utf8')));
+    } catch {
+      return send(res, 200, { ok: false, stage: 'none', error: 'no telegram status yet' });
+    }
+  }
+
+  if (req.method === 'POST' && url.pathname === '/tg/test') {
+    if (!keyMatches(RELAY_KEY, req.headers['x-relay-key'])) {
+      return send(res, 401, { ok: false, error: 'unauthorized' });
+    }
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+      if (body.length > 4096) req.destroy();
+    });
+    req.on('end', async () => {
+      let chatId = '';
+      try {
+        chatId = String(JSON.parse(body || '{}').chat_id || '');
+      } catch {
+        chatId = '';
+      }
+      if (!chatId) return send(res, 400, { ok: false, error: 'chat_id required' });
+      try {
+        const configResponse = await fetch(`${FRONT_URL}/bot/config`, {
+          headers: { 'x-relay-key': RELAY_KEY },
+          signal: AbortSignal.timeout(15000),
+        });
+        const config = await configResponse.json();
+        if (!config.token) return send(res, 400, { ok: false, error: 'no bot token saved in the Worker' });
+        execFile(
+          'bash',
+          [join(WORKDIR, 'runner', 'tg-test.sh'), '', chatId],
+          { env: { ...process.env, TG_TOKEN: config.token }, timeout: 600000 },
+          (error, stdout, stderr) => {
+            if (error) return send(res, 500, { ok: false, error: String(stderr || error.message).slice(0, 400) });
+            try {
+              return send(res, 200, JSON.parse(stdout.trim().split('\n').pop()));
+            } catch {
+              return send(res, 500, { ok: false, error: stdout.slice(0, 400) });
+            }
+          },
+        );
+      } catch (error) {
+        return send(res, 500, { ok: false, error: String(error.message || error) });
+      }
+    });
+    return undefined;
   }
 
   if (req.method === 'POST' && url.pathname === '/stop') {
