@@ -2,6 +2,10 @@
 # Starts the local Bot API server inside the runner and proves a file above
 # 50 MB can be sent through it. Writes the result to $STATUS_FILE.
 #
+# The server sends files only. It never registers a webhook and nothing polls
+# it, so Telegram delivers every update to the Worker's webhook and nowhere
+# else: one update path, one answer.
+#
 # Nothing here prints the bot token: it is read from the Worker, passed to
 # docker through the environment, and masked in the log.
 set -uo pipefail
@@ -12,31 +16,27 @@ PORT="${TG_PORT:-8081}"
 WORKDIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 write_status() {
-  python3 - "$STATUS_FILE" "$@" <<'PY'
+  python3 - "$STATUS_FILE" "$@" <<'PYJSON'
 import json, sys
 path = sys.argv[1]
 payload = json.loads(sys.argv[2])
 with open(path, 'w') as handle:
     json.dump(payload, handle)
-PY
+PYJSON
+}
+
+field() {
+  printf '%s' "$1" | python3 -c "import json,sys
+try: print(json.load(sys.stdin).get('$2','') or '')
+except Exception: print('')"
 }
 
 CONFIG="$(curl -sS --max-time 30 -H "x-relay-key: ${RELAY_KEY}" "${FRONT_URL}/bot/config" || true)"
-TOKEN="$(printf '%s' "$CONFIG" | python3 -c 'import json,sys
-try: print(json.load(sys.stdin).get("token",""))
-except Exception: print("")')"
-API_ID="$(printf '%s' "$CONFIG" | python3 -c 'import json,sys
-try: print(json.load(sys.stdin).get("api_id",""))
-except Exception: print("")')"
-API_HASH="$(printf '%s' "$CONFIG" | python3 -c 'import json,sys
-try: print(json.load(sys.stdin).get("api_hash",""))
-except Exception: print("")')"
-OWNER_CHAT="$(printf '%s' "$CONFIG" | python3 -c 'import json,sys
-try: print(json.load(sys.stdin).get("owner_chat_id",""))
-except Exception: print("")')"
-WEBHOOK_SECRET="$(printf '%s' "$CONFIG" | python3 -c 'import json,sys
-try: print(json.load(sys.stdin).get("webhook_secret",""))
-except Exception: print("")')"
+TOKEN="$(field "$CONFIG" token)"
+API_ID="$(field "$CONFIG" api_id)"
+API_HASH="$(field "$CONFIG" api_hash)"
+OWNER_CHAT="$(field "$CONFIG" owner_chat_id)"
+WEBHOOK_SECRET="$(field "$CONFIG" webhook_secret)"
 
 if [ -z "$TOKEN" ] || [ -z "$API_ID" ] || [ -z "$API_HASH" ]; then
   echo "telegram: bot settings are not saved in the Worker yet; skipping the local Bot API server"
@@ -86,16 +86,25 @@ echo "telegram: local Bot API server answered getMe"
 BOT_USERNAME="$(printf '%s' "$ME" | python3 -c 'import json,sys
 print((json.load(sys.stdin).get("result") or {}).get("username",""))')"
 
-# Keep updates flowing to the Worker even if Telegram hands them to this
-# session instead of the cloud one.
-WEBHOOK_OK="false"
-if [ -n "$WEBHOOK_SECRET" ]; then
-  HOOK="$(curl -sS --max-time 20 -X POST "http://127.0.0.1:${PORT}/bot${TOKEN}/setWebhook" \
+# Sending only: make sure this session holds no webhook at all.
+LOCAL_HOOK="$(curl -sS --max-time 20 -X POST "http://127.0.0.1:${PORT}/bot${TOKEN}/deleteWebhook" 2>/dev/null || true)"
+LOCAL_WEBHOOK="unknown"
+printf '%s' "$LOCAL_HOOK" | grep -q '"ok":true' && LOCAL_WEBHOOK="none"
+echo "telegram: local server webhook state: ${LOCAL_WEBHOOK}"
+
+# Guard against drift: the cloud session must keep pointing at the Worker.
+CLOUD_HOOK="$(curl -sS --max-time 20 "https://api.telegram.org/bot${TOKEN}/getWebhookInfo" 2>/dev/null || true)"
+CLOUD_URL="$(printf '%s' "$CLOUD_HOOK" | python3 -c 'import json,sys
+try: print((json.load(sys.stdin).get("result") or {}).get("url",""))
+except Exception: print("")')"
+CLOUD_WEBHOOK="unchanged"
+if [ "$CLOUD_URL" != "${FRONT_URL}/tg/webhook" ] && [ -n "$WEBHOOK_SECRET" ]; then
+  FIX="$(curl -sS --max-time 20 -X POST "https://api.telegram.org/bot${TOKEN}/setWebhook" \
     -d "url=${FRONT_URL}/tg/webhook" -d "secret_token=${WEBHOOK_SECRET}" \
     -d 'allowed_updates=["message","callback_query"]' 2>/dev/null || true)"
-  printf '%s' "$HOOK" | grep -q '"ok":true' && WEBHOOK_OK="true"
+  printf '%s' "$FIX" | grep -q '"ok":true' && CLOUD_WEBHOOK="restored"
 fi
-echo "telegram: webhook set on the local server: ${WEBHOOK_OK}"
+echo "telegram: cloud webhook: ${CLOUD_WEBHOOK} (${CLOUD_URL:-none})"
 
 TEST_JSON='{"ok": false, "error": "no owner chat id yet: send /start to the bot once"}'
 if [ -n "$OWNER_CHAT" ]; then
@@ -104,16 +113,17 @@ fi
 echo "telegram: big file test: $(printf '%s' "$TEST_JSON" | python3 -c 'import json,sys
 d=json.load(sys.stdin); print(("ok" if d.get("ok") else "failed"), d.get("bytes"), d.get("error") or "")')"
 
-STATUS="$(BOT_USERNAME="$BOT_USERNAME" WEBHOOK_OK="$WEBHOOK_OK" TEST_JSON="$TEST_JSON" python3 - <<'PY'
+STATUS="$(BOT_USERNAME="$BOT_USERNAME" LOCAL_WEBHOOK="$LOCAL_WEBHOOK" CLOUD_WEBHOOK="$CLOUD_WEBHOOK" TEST_JSON="$TEST_JSON" python3 - <<'PYSTATUS'
 import json, os
 print(json.dumps({
     'ok': True,
     'stage': 'ready',
     'bot_username': os.environ.get('BOT_USERNAME', ''),
-    'webhook_on_local_server': os.environ.get('WEBHOOK_OK') == 'true',
+    'local_webhook': os.environ.get('LOCAL_WEBHOOK', 'unknown'),
+    'cloud_webhook': os.environ.get('CLOUD_WEBHOOK', 'unknown'),
     'test': json.loads(os.environ.get('TEST_JSON') or '{}'),
 }))
-PY
+PYSTATUS
 )"
 write_status "$STATUS"
 echo "telegram: setup finished"
