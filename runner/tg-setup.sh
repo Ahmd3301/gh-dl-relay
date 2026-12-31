@@ -87,14 +87,22 @@ BOT_USERNAME="$(printf '%s' "$ME" | python3 -c 'import json,sys
 print((json.load(sys.stdin).get("result") or {}).get("username",""))')"
 
 # The runner answers everything except /On and /Off, so this session points
-# Telegram at the control server on loopback. The Worker's own session gets
-# the same update and drops it, which is what keeps one reply per message.
-LOCAL_HOOK="$(curl -sS --max-time 20 -X POST "http://127.0.0.1:${PORT}/bot${TOKEN}/setWebhook" \
-  -d "url=http://127.0.0.1:${CONTROL_PORT:-8080}/tg/update" \
-  -d "secret_token=${WEBHOOK_SECRET}" \
-  -d 'allowed_updates=["message","callback_query"]' 2>/dev/null || true)"
+# Telegram at the control server. Loopback first; if the server insists on a
+# public https URL, the tunnel hostname is used instead. Either way the secret
+# header is required, so the route cannot be driven by anyone else.
 LOCAL_WEBHOOK="failed"
-printf '%s' "$LOCAL_HOOK" | grep -q '"ok":true' && LOCAL_WEBHOOK="loopback"
+LOCAL_WEBHOOK_DETAIL=""
+for HOOK_URL in "http://127.0.0.1:${CONTROL_PORT:-8080}/tg/update" "${FRONT_URL}/tg/update"; do
+  LOCAL_HOOK="$(curl -sS --max-time 20 -X POST "http://127.0.0.1:${PORT}/bot${TOKEN}/setWebhook" \
+    -d "url=${HOOK_URL}" \
+    -d "secret_token=${WEBHOOK_SECRET}" \
+    -d 'allowed_updates=["message","callback_query"]' 2>/dev/null || true)"
+  LOCAL_WEBHOOK_DETAIL="$(printf '%s' "$LOCAL_HOOK" | head -c 300)"
+  if printf '%s' "$LOCAL_HOOK" | grep -q '"ok":true'; then
+    LOCAL_WEBHOOK="$HOOK_URL"
+    break
+  fi
+done
 echo "telegram: local session webhook: ${LOCAL_WEBHOOK}"
 
 # Guard against drift: the cloud session must keep pointing at the Worker.
@@ -118,13 +126,14 @@ fi
 echo "telegram: big file test: $(printf '%s' "$TEST_JSON" | python3 -c 'import json,sys
 d=json.load(sys.stdin); print(("ok" if d.get("ok") else "failed"), d.get("bytes"), d.get("error") or "")')"
 
-STATUS="$(BOT_USERNAME="$BOT_USERNAME" LOCAL_WEBHOOK="$LOCAL_WEBHOOK" CLOUD_WEBHOOK="$CLOUD_WEBHOOK" TEST_JSON="$TEST_JSON" python3 - <<'PYSTATUS'
+STATUS="$(BOT_USERNAME="$BOT_USERNAME" LOCAL_WEBHOOK="$LOCAL_WEBHOOK" LOCAL_WEBHOOK_DETAIL="$LOCAL_WEBHOOK_DETAIL" CLOUD_WEBHOOK="$CLOUD_WEBHOOK" TEST_JSON="$TEST_JSON" python3 - <<'PYSTATUS'
 import json, os
 print(json.dumps({
     'ok': True,
     'stage': 'ready',
     'bot_username': os.environ.get('BOT_USERNAME', ''),
     'local_webhook': os.environ.get('LOCAL_WEBHOOK', 'unknown'),
+    'local_webhook_detail': os.environ.get('LOCAL_WEBHOOK_DETAIL', ''),
     'cloud_webhook': os.environ.get('CLOUD_WEBHOOK', 'unknown'),
     'test': json.loads(os.environ.get('TEST_JSON') or '{}'),
 }))
