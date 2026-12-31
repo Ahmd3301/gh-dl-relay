@@ -272,7 +272,7 @@ export function buildArgs(s) {
   const args = [s.url, '--save-name', name, '-H', 'DNT: 1', '-H', 'Sec-GPC: 1', '-H', 'accept: /, application/vnd.t1c.int-1164'];
   if (s.userAgent) args.push('-H', `User-Agent: ${s.userAgent}`);
   if (s.referer) args.push('-H', `Referer: ${s.referer}`);
-  if (s.key) args.push('--key', s.key);
+  if (s.key) args.push('--key', s.key, '--decryption-binary-path', 'mp4decrypt.exe');
   const audio = s.audio[s.selectedAudio];
   // This build of N_m3u8DL-RE has no --audio-language; audio is chosen with
   // -sa, the same way video and subtitles are. Passing the other spelling
