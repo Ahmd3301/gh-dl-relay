@@ -192,19 +192,6 @@ def procs(pattern):
             pass
     return rows
 
-def botapi_counters():
-    pids = subprocess.run(["pgrep", "-f", "telegram-bot-api"], capture_output=True, text=True).stdout.split()
-    counters = {}
-    if pids:
-        try:
-            for line in open("/proc/" + pids[0] + "/io"):
-                name, value = line.split(":")
-                counters[name.strip()] = int(value)
-        except Exception:
-            pass
-    return counters
-
-botapi_io = botapi_counters()
 
 dl = 0
 for root_dir in glob.glob("/tmp/dl-*"):
@@ -227,7 +214,7 @@ print(json.dumps({
     "tunnel": procs("cloudflared tunnel"),
     "botapi": procs("telegram-bot-api"),
     "downloads_mb": round(dl / 1e6),
-    "botapi_io": botapi_io,
+    "botapi_stats": subprocess.run(["docker", "stats", "--no-stream", "--format", "{{json .}}", "tgbotapi"], capture_output=True, text=True).stdout.strip()[:400],
     "tgdata_mb": round(sum(os.path.getsize(os.path.join(b, f)) for b, _d, fs in os.walk("/tmp/tgdata") for f in fs) / 1e6),
     "botapi_config": subprocess.run(["docker", "inspect", "--format", "{{json .Config.Entrypoint}} {{json .Config.Cmd}} {{json .Mounts}}", "tgbotapi"], capture_output=True, text=True).stdout.strip()[:900],
 }))'`;
