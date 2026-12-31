@@ -208,31 +208,6 @@ async function tgCall(env, method, payload) {
   }
 }
 
-const MAIN_KEYBOARD = {
-  inline_keyboard: [
-    [{ text: 'My files', callback_data: 'files' }, { text: 'Account', callback_data: 'account' }],
-    [{ text: 'Usage', callback_data: 'usage' }, { text: 'Settings', callback_data: 'settings' }],
-  ],
-};
-
-const USAGE_KEYBOARD = {
-  inline_keyboard: [
-    [{ text: 'Cloudflare', callback_data: 'usage_cf' }, { text: 'GitHub', callback_data: 'usage_gh' }],
-    [{ text: 'Back', callback_data: 'home' }],
-  ],
-};
-
-const WELCOME = 'S Downloader Bot.\nSend the link or URL\nMPD###Key:KID';
-
-const HELP = [
-  'Commands',
-  '/start - welcome and buttons',
-  '/help - this list',
-  '/On GitHub - start the GitHub relay',
-  '/Off GitHub - stop it',
-  '/testfile - send a 60 MB test file through the local Bot API server',
-].join('\n');
-
 async function send(env, chatId, text, extra = {}) {
   return tgCall(env, 'sendMessage', { chat_id: chatId, text, disable_web_page_preview: true, ...extra });
 }
@@ -309,70 +284,12 @@ async function handleOffGithub(env, ctx, chatId) {
   })());
 }
 
-async function handleTestFile(env, ctx, chatId) {
-  const cfg = config(env);
-  if (!cfg.runnerUrl) {
-    await send(env, chatId, 'The runner address is not configured.');
-    return;
-  }
-  await send(env, chatId, 'Sending a 60 MB test file through the local Bot API server…');
-  ctx.waitUntil((async () => {
-    try {
-      const response = await fetch(`${cfg.runnerUrl}/tg/test`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', 'x-relay-key': String(env.RELAY_KEY || '') },
-        body: JSON.stringify({ chat_id: String(chatId) }),
-        signal: AbortSignal.timeout(120000),
-      });
-      const body = await response.json().catch(() => ({}));
-      if (body.ok) {
-        await send(env, chatId, `Test file sent: ${body.bytes} bytes, Telegram message ${body.message_id}, ${body.seconds}s.`);
-      } else {
-        await send(env, chatId, `Test file failed: ${body.error || response.status}.`);
-      }
-    } catch (error) {
-      await send(env, chatId, `Test file failed: ${String(error.message || error)}.`);
-    }
-  })());
-}
-
-async function handleCallback(env, ctx, query) {
-  const data = query.data || '';
-  const chatId = query.message ? query.message.chat.id : null;
-  if (chatId === null) return;
-  const owner = await claimOwner(env, chatId);
-  if (String(chatId) !== String(owner)) return;
-  await tgCall(env, 'answerCallbackQuery', { callback_query_id: query.id });
-  const cfg = config(env);
-
-  if (data === 'files') {
-    await send(env, chatId, 'My files is not built yet. Downloading and delivery come in the next phase.');
-    return;
-  }
-  if (data === 'account') {
-    await send(env, chatId, `Account\nPrivate bot, one owner.\nChat id: ${chatId}`);
-    return;
-  }
-  if (data === 'usage') {
-    await send(env, chatId, 'Usage', { reply_markup: USAGE_KEYBOARD });
-    return;
-  }
-  if (data === 'usage_cf') {
-    await send(env, chatId, 'Cloudflare usage is not connected yet. The Worker and the tunnel run on the free plan.');
-    return;
-  }
-  if (data === 'usage_gh') {
-    await send(env, chatId, await githubUsage(env, cfg));
-    return;
-  }
-  if (data === 'settings') {
-    const botUsername = await kvGet(env, 'bot_username');
-    await send(env, chatId, `Settings are held in the Worker, not on a page.\nBot: ${botUsername ? '@' + botUsername : 'not set'}\napi_id and api_hash: ${(await kvGet(env, 'api_id')) ? 'saved' : 'not set'}\nChange them through the vault link I send you.`);
-    return;
-  }
-  if (data === 'home') {
-    await send(env, chatId, WELCOME, { reply_markup: MAIN_KEYBOARD });
-  }
+// The Worker answers /On and /Off and nothing else. Every other message is
+// the runner's business: the local Bot API server delivers the same update to
+// the runner, which answers it. Dropping it here is what keeps one reply per
+// message.
+async function handleCallback() {
+  return undefined;
 }
 
 async function handleMessage(env, ctx, message) {
@@ -382,15 +299,6 @@ async function handleMessage(env, ctx, message) {
   const owner = await claimOwner(env, chatId);
   if (String(chatId) !== String(owner)) return;
 
-  const lower = text.toLowerCase();
-  if (lower.startsWith('/start')) {
-    await send(env, chatId, WELCOME, { reply_markup: MAIN_KEYBOARD });
-    return;
-  }
-  if (lower.startsWith('/help')) {
-    await send(env, chatId, HELP);
-    return;
-  }
   if (/^\/on(\s|@|$)/i.test(text)) {
     await handleOnGithub(env, ctx, chatId);
     return;
@@ -399,11 +307,8 @@ async function handleMessage(env, ctx, message) {
     await handleOffGithub(env, ctx, chatId);
     return;
   }
-  if (lower.startsWith('/testfile')) {
-    await handleTestFile(env, ctx, chatId);
-    return;
-  }
-  await send(env, chatId, 'Send a link, or use /help for the commands.');
+  // Not ours: the runner answers it. Nothing is forwarded.
+  return undefined;
 }
 
 // ---- HTTP -----------------------------------------------------------------
