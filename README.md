@@ -84,8 +84,8 @@ step edits that message, and every screen has inline Back and Refresh.
 
 Download runs `N_m3u8DL-RE` with the headers and key the person typed, the
 audio language and subtitle format they chose, and
-`-M format=mp4:skip_sub=...`. The same message then shows Downloading with
-yt-dlp's - no, with N_m3u8DL-RE's own percentage, then Uploading with a bar
+`-M format=mp4:skip_sub=...`. The same message then shows Downloading with N_m3u8DL-RE's own percentage,
+then Uploading with a bar
 built from the bytes actually streamed to the local Bot API server. A file
 over Telegram's 2000 MB ceiling is refused before the upload with a message
 saying to pick a lower quality, and an upload failure is written to the same
