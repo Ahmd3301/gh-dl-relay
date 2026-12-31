@@ -7,32 +7,7 @@
 // Steps: User-Agent -> Referer -> KEY:IV -> quality -> audio -> subtitles ->
 // Download or Delete. The headers and key feed N_m3u8DL-RE directly.
 import { spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-// mp4decrypt (Bento4 1.6.0, Linux x86-64) is vendored in this repository
-// as base64 text under tools/, so no run ever downloads it. It is decoded
-// once per run into the temp directory. On Linux N_m3u8DL-RE only accepts
-// the name mp4decrypt with no .exe suffix: passing mp4decrypt.exe makes it
-// report "mp4decrypt not found" even when the file exists, verified
-// against the 20260628 build. Both names are written; the plain name is
-// the one handed over.
-let mp4decryptPath = null;
-function ensureMp4decrypt() {
-  if (mp4decryptPath && existsSync(mp4decryptPath)) return mp4decryptPath;
-  const here = dirname(fileURLToPath(import.meta.url));
-  const encoded = readFileSync(join(here, '..', 'tools', 'mp4decrypt.exe.b64'), 'utf8');
-  const bytes = Buffer.from(encoded, 'base64');
-  const target = join(tmpdir(), 'mp4decrypt');
-  writeFileSync(target, bytes);
-  chmodSync(target, 0o755);
-  writeFileSync(join(tmpdir(), 'mp4decrypt.exe'), bytes);
-  chmodSync(join(tmpdir(), 'mp4decrypt.exe'), 0o755);
-  mp4decryptPath = target;
-  return target;
-}
+import { mkdirSync, readdirSync, statSync } from 'node:fs';
 
 const TICK = '✅';
 const CROSS = '❌';
@@ -40,6 +15,70 @@ export const BACK = '⬅️ Back';
 const REFRESH = '🔄 Refresh';
 
 const sessions = new Map();
+
+// The three steps that are answered by typing. A pasted line can answer any
+// of them, so the flow asks only for the ones still open, in this order.
+export const STEP_ORDER = ['ua', 'referer', 'key'];
+
+const KEY_SHAPE = /^[0-9a-fA-F]{32}:[0-9a-fA-F]{32}$/;
+
+// Null when the key is usable, otherwise the fault in plain words.
+export function keyFault(value) {
+  const text = String(value || '').trim();
+  if (KEY_SHAPE.test(text)) return null;
+  const parts = text.split(':');
+  if (parts.length !== 2) return `It has ${parts.length === 1 ? 'no colon' : `${parts.length} parts`} where there should be one colon.`;
+  if (/[^0-9a-fA-F]/.test(parts[0] + parts[1])) return 'It contains characters that are not hex (0-9 and a-f).';
+  return `It has ${parts[0].length} characters before the colon and ${parts[1].length} after; both halves must be 32.`;
+}
+
+// One line can carry the whole setup: URL - UserAgent - Referer - Key:KID.
+// " - " is the separator because a URL and a user agent both contain plain
+// dashes. Parts are positional: what is given is kept in order, and a part
+// left empty (or written as skip) counts as skipped.
+export function parseLine(text) {
+  const raw = String(text || '').trim();
+  if (!raw.includes(' - ')) return null;
+  // Split on the literal separator so an empty part ("URL -  - Referer")
+  // still lands in its own slot.
+  const parts = raw.split(' - ');
+  while (parts.length && !parts[parts.length - 1].trim()) parts.pop();
+  if (parts.length < 2) return null;
+  if (!/^https?:\/\/\S+$/i.test(parts[0].trim())) return null;
+  // undefined: the line did not carry this part, so it is still to be asked.
+  // '': the part was written as skip, so that step is answered with nothing.
+  const at = (index) => {
+    if (parts[index] === undefined) return undefined;
+    const value = parts[index].trim();
+    if (!value) return undefined;
+    if (/^(skip|none|-)$/i.test(value)) return '';
+    return value;
+  };
+  return { url: parts[0].trim(), userAgent: at(1), referer: at(2), key: at(3), count: parts.length };
+}
+
+export function markDone(s, step) {
+  s.done = s.done || {};
+  s.done[step] = true;
+}
+
+// The next step that has no answer yet, starting after fromStep (or from the
+// first step when fromStep is omitted).
+export function advance(s, fromStep) {
+  const start = fromStep ? STEP_ORDER.indexOf(fromStep) + 1 : 0;
+  for (let i = Math.max(0, start); i < STEP_ORDER.length; i += 1) {
+    if (!(s.done && s.done[STEP_ORDER[i]])) {
+      s.step = STEP_ORDER[i];
+      return s.step;
+    }
+  }
+  s.step = 'quality';
+  return 'quality';
+}
+
+export function allSessions() {
+  return Object.fromEntries(sessions);
+}
 
 function session(chatId) {
   const key = String(chatId);
@@ -63,6 +102,7 @@ export function startSession(chatId, url) {
   s.selectedQuality = null;
   s.selectedAudio = null;
   s.selectedSubs = null;
+  s.done = {};
   s.qualities = [];
   s.audio = [];
   s.subs = [];
@@ -297,7 +337,7 @@ export function buildArgs(s) {
   const args = [s.url, '--save-name', name, '-H', 'DNT: 1', '-H', 'Sec-GPC: 1', '-H', 'accept: /, application/vnd.t1c.int-1164'];
   if (s.userAgent) args.push('-H', `User-Agent: ${s.userAgent}`);
   if (s.referer) args.push('-H', `Referer: ${s.referer}`);
-  if (s.key) args.push('--key', s.key, '--decryption-binary-path', ensureMp4decrypt());
+  if (s.key) args.push('--key', s.key);
   const audio = s.audio[s.selectedAudio];
   // This build of N_m3u8DL-RE has no --audio-language; audio is chosen with
   // -sa, the same way video and subtitles are. Passing the other spelling
@@ -316,12 +356,8 @@ export function buildArgs(s) {
 export function runDownload(s, workdir, onProgress) {
   mkdirSync(workdir, { recursive: true });
   const { args } = buildArgs(s);
-  // The 20260628 build checks for mp4decrypt on PATH (or beside itself)
-  // before honouring --decryption-binary-path, so the temp directory
-  // holding the vendored copy goes on the child's PATH.
-  const env = { ...process.env, PATH: `${tmpdir()}:${process.env.PATH || ''}` };
   return new Promise((resolve) => {
-    const child = spawn('N_m3u8DL-RE', args, { cwd: workdir, env });
+    const child = spawn('N_m3u8DL-RE', args, { cwd: workdir, env: { ...process.env } });
     let tail = '';
     child.stdout.on('data', (chunk) => {
       const text = chunk.toString();
