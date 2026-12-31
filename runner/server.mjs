@@ -211,6 +211,10 @@ async function handleFlowCallback(chatId, query, data) {
   s.messageId = query.message ? query.message.message_id : s.messageId;
   s.chatId = chatId;
 
+  if (data === 'err') {
+    await tg('sendMessage', { chat_id: chatId, text: `Detail:\n${s.lastDetail || 'nothing recorded'}` });
+    return true;
+  }
   if (data === 'del') {
     sessions_delete(chatId);
     await editScreen(chatId, query, 'Deleted.');
@@ -287,29 +291,70 @@ function sessions_delete(chatId) {
   for (const key of Object.keys(s)) delete s[key];
 }
 
-async function loadStreams(s, query) {
+const KEY_FORMAT = /^[0-9a-fA-F]{32}:[0-9a-fA-F]{32}$/;
+
+// The key is the one answer with a shape worth checking before it is used, so
+// the person is told plainly whether it was accepted or what is wrong with it.
+async function takeKey(s, text) {
+  const value = text.trim();
+  if (!KEY_FORMAT.test(value)) {
+    const parts = value.split(':');
+    const what = parts.length !== 2
+      ? `It has ${parts.length === 1 ? 'no colon' : parts.length + ' parts'} where there should be one colon.`
+      : /[^0-9a-fA-F]/.test(parts[0] + parts[1])
+        ? 'It contains characters that are not hex (0-9 and a-f).'
+        : `It has ${parts[0].length} characters before the colon and ${parts[1].length} after; both halves must be 32.`;
+    const sent = await tg('sendMessage', {
+      chat_id: s.chatId,
+      text: `That key is not in the right form. ${what}\nA valid key is 32 hex characters, a colon, then 32 hex characters.\nSend it again, or press Skip.`,
+      reply_markup: { inline_keyboard: [[{ text: 'Skip', callback_data: 'skip:key' }], [{ text: BACK, callback_data: 'nav:back' }]] },
+    });
+    if (sent && sent.result) s.messageId = sent.result.message_id;
+    return;
+  }
+  s.key = value;
+  s.step = 'quality';
+  await loadStreams(s, null, true);
+}
+
+async function loadStreams(s, query, asNewMessage = false) {
   try {
     await probe(s);
   } catch (error) {
-    if (s.messageId) {
-      await tg('editMessageText', {
-        chat_id: s.chatId, message_id: s.messageId,
-        text: `Could not read the link: ${String(error.message || error)}`,
-      });
-    }
+    const sent = await tg('sendMessage', {
+      chat_id: s.chatId,
+      text: `Could not read the link: ${String(error.message || error)}`,
+    });
+    if (sent && sent.result) s.messageId = sent.result.message_id;
     return;
   }
   s.step = 'quality';
-  await paintScreen(s);
+  await showStep(s, asNewMessage);
 }
 
-// N_m3u8DL-RE ends a failure with a .NET stack trace; the line that says what
-// actually happened is above it.
-function downloadError(tail) {
+// A failure is reported in plain words. The downloader's own output ends in a
+// .NET stack trace, which is not an error message; the detail is kept for the
+// Details button instead.
+function plainReason(tail) {
+  const text = String(tail || '');
+  if (/\b403\b|Forbidden/i.test(text)) return 'The site refused the request (403). The Referer or the User-Agent is probably not what it wants.';
+  if (/\b404\b|Not Found/i.test(text)) return 'The link answered 404: the address is wrong or the video is gone.';
+  if (/\b401\b|Unauthorized/i.test(text)) return 'The link answered 401: it needs a valid key or header.';
+  if (/decrypt|AES|CENC|Widevine|key/i.test(text)) return 'It downloaded but could not decrypt: the key does not match this stream.';
+  if (/timeout|timed out/i.test(text)) return 'The download timed out before it finished.';
+  if (/resolve|No such host|Name or service/i.test(text)) return 'The address could not be resolved.';
+  if (/SSL|TLS|certificate/i.test(text)) return 'The connection failed its TLS check.';
+  if (/no streams|Parsing streams|streams? not found/i.test(text)) return 'The link was read but it lists no streams to download.';
+  return 'The downloader stopped before it produced a file.';
+}
+
+function detailLines(tail) {
   const lines = String(tail || '').split('\n').map((line) => line.trim()).filter(Boolean);
-  const meaningful = lines.filter((line) => !/^at\s/.test(line) && !/MoveNext/.test(line) && !/^---\s*End of/.test(line) && !/^tput:/.test(line));
-  const error = meaningful.find((line) => /exception|error|failed|not found|forbidden|denied|unable/i.test(line));
-  return (error || meaningful.slice(-1)[0] || 'no output').slice(0, 300);
+  return lines
+    .filter((line) => !/^at\s/.test(line) && !/MoveNext/.test(line) && !/^---\s*End of/.test(line) && !/^tput:/.test(line))
+    .slice(-6)
+    .join('\n')
+    .slice(0, 800) || 'no detail';
 }
 
 async function runTheDownload(s) {
@@ -325,10 +370,12 @@ async function runTheDownload(s) {
     });
   };
   const result = await runDownload(s, workdir, (pct) => paint('Downloading', pct));
+  s.lastDetail = detailLines(result.tail);
   if (!result.file) {
     await tg('editMessageText', {
       chat_id: s.chatId, message_id: s.messageId,
-      text: `Download failed.\n---\n${downloadError(result.tail)}`,
+      text: `Download failed.\n${plainReason(result.tail)}`,
+      reply_markup: { inline_keyboard: [[{ text: 'Details', callback_data: 'err' }]] },
     });
     sessions_delete(s.chatId);
     return;
@@ -408,7 +455,7 @@ async function handleMessage(message) {
     active.messageId = active.messageId || null;
     if (active.step === 'ua') { active.userAgent = text; active.step = 'referer'; await showStep(active, true); return; }
     if (active.step === 'referer') { active.referer = text; active.step = 'key'; await showStep(active, true); return; }
-    if (active.step === 'key') { active.key = text; active.step = 'quality'; await loadStreams(active, null); return; }
+    if (active.step === 'key') { await takeKey(active, text); return; }
     await paintScreen(active);
     return;
   }
