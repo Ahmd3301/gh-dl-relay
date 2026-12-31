@@ -156,9 +156,15 @@ function parseMpd(text) {
   for (const match of text.matchAll(/<AdaptationSet\b([^>]*)>([\s\S]*?)<\/AdaptationSet>/g)) {
     const setAttrs = attributes(match[1]);
     const body = match[2];
-    const kind = (setAttrs.contentType || '').toLowerCase();
+    let kind = (setAttrs.contentType || '').toLowerCase();
     const lang = setAttrs.lang || '';
-    if (kind === 'video' || /<Representation[^>]*height=/.test(body)) {
+    // Some manifests leave contentType off; read the kind from the bodies.
+    if (!kind) {
+      if (/mimeType="audio|codecs="(mp4a|opus|ac-3|ec-3|vorbis)/i.test(body)) kind = 'audio';
+      else if (/mimeType="(text|application\/ttml|application\/mp4)"[^>]*codecs="(stpp|wvtt)/i.test(body) || /mimeType="text/i.test(body)) kind = 'text';
+      else if (/height=|<Representation[^>]*width=/.test(body)) kind = 'video';
+    }
+    if (kind === 'video' || (!kind && /<Representation[^>]*height=/.test(body))) {
       for (const rep of body.matchAll(/<Representation\b([^>]*)\/?>/g)) {
         const a = attributes(rep[1]);
         const height = Number(a.height || 0);
@@ -228,7 +234,9 @@ export async function probe(s) {
   const { text } = await readManifest(s.url, headers);
   const parsed = text.includes('<MPD') ? parseMpd(text) : parseHls(text);
   s.qualities = parsed.qualities;
-  s.audio = parsed.audio;
+  // Never leave the audio step empty: if the manifest did not name a track,
+  // offer the default one, which is what the downloader uses anyway.
+  s.audio = parsed.audio.length ? parsed.audio : [{ label: 'default (not listed)', id: '', lang: '' }];
   s.subs = parsed.subs;
   return parsed;
 }
