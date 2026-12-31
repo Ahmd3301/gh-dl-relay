@@ -56,8 +56,12 @@ const server = createServer((req, res) => {
         stop_requested: state.stopRequested,
       });
     }
-    // Telegram side: what the local Bot API server setup found.
+    // Telegram side: what the local Bot API server setup found. Behind the
+    // relay key, because it names the bot and a Telegram file id.
     if (url.pathname === '/tg/status') {
+      if (!keyMatches(RELAY_KEY, req.headers['x-relay-key'])) {
+        return send(res, 401, { ok: false, error: 'unauthorized' });
+      }
       try {
         return send(res, 200, JSON.parse(readFileSync(TG_STATUS, 'utf8')));
       } catch {
