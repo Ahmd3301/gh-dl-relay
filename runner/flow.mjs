@@ -327,15 +327,17 @@ function toBytes(value, unit) {
   return Math.round(Number(value) * scale);
 }
 
-// What the tool's status line says right now, in the shape the display wants.
+// What the tool says right now, in the shape the display wants. The stage
+// comes from the status line, but the figures are taken from the whole screen:
+// on a narrow terminal the tool wraps the line and splits them apart, and they
+// are still the tool's own numbers.
 function readStatus(text) {
   const lines = [...text.matchAll(STATUS_LINE)];
   if (!lines.length) return null;
-  const raw = lines[lines.length - 1][0];
   const stage = { Vid: 'video', Aud: 'audio', Sub: 'subs' }[lines[lines.length - 1][1]];
-  const percent = raw.match(/([\d.]+)%/);
-  const size = raw.match(/([\d.]+)([KMGT]?B)\/([\d.]+)([KMGT]?B)/);
-  const speed = raw.match(/([\d.]+)([KMGT]?B)ps/);
+  const percent = [...text.matchAll(/([\d.]+)%/g)].pop();
+  const size = [...text.matchAll(/([\d.]+)([KMGT]?B)\/([\d.]+)([KMGT]?B)/g)].pop();
+  const speed = [...text.matchAll(/([\d.]+)([KMGT]?B)ps/g)].pop();
   if (!percent && !size) return null;
   return {
     stage,
