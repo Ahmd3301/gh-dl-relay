@@ -213,6 +213,8 @@ print(json.dumps({
     "tunnel": procs("cloudflared tunnel"),
     "botapi": procs("telegram-bot-api"),
     "downloads_mb": round(dl / 1e6),
+    "botapi_io": subprocess.run(["bash", "-c", "pid=$(pgrep -f telegram-bot-api | head -1); awk '/read_bytes|write_bytes|rchar|wchar/{printf \"%s=%s \", $1, $2}' /proc/$pid/io"], capture_output=True, text=True).stdout.strip(),
+    "tgdata_mb": round(sum(os.path.getsize(os.path.join(b, f)) for b, _d, fs in os.walk("/tmp/tgdata") for f in fs) / 1e6),
     "botapi_config": subprocess.run(["docker", "inspect", "--format", "{{json .Config.Entrypoint}} {{json .Config.Cmd}} {{json .Mounts}}", "tgbotapi"], capture_output=True, text=True).stdout.strip()[:900],
 }))'`;
 
@@ -225,6 +227,8 @@ let lastUpload = null;
 let lastProgress = null;
 let lastThumbAt = null;
 let lastScreen = null;
+// auto: path first, streaming as the fallback. path/stream: forced, for tests.
+let uploadMode = 'auto';
 
 async function editScreen(chatId, query, text, keyboard) {
   const messageId = query.message ? query.message.message_id : null;
@@ -677,6 +681,12 @@ async function handleMessage(message) {
     return;
   }
 
+  const mode = text.match(/^\/uploadmode(?:@\w+)?\s+(auto|path|stream)$/i);
+  if (mode) {
+    uploadMode = mode[1].toLowerCase();
+    return say(chatId, `Upload mode: ${uploadMode}`);
+  }
+
   // Two thread settings can be compared back to back without a redeploy.
   const threads = text.match(/^\/threads(?:@\w+)?\s+(\d+)$/i);
   if (threads) {
@@ -1127,10 +1137,13 @@ async function uploadVideo(chatId, filePath, onProgress, thumbPath, media) {
     return response.json();
   };
 
-  const uriAttempt = await byField(`file://${filePath}`, thumbPath ? `file://${thumbPath}` : null);
-  if (uriAttempt && uriAttempt.ok) return { ...uriAttempt, mode: 'file-uri' };
-  const pathAttempt = await byField(filePath, thumbPath || null);
-  if (pathAttempt && pathAttempt.ok) return { ...pathAttempt, mode: 'path' };
+  if (uploadMode !== 'stream') {
+    const uriAttempt = await byField(`file://${filePath}`, thumbPath ? `file://${thumbPath}` : null);
+    if (uriAttempt && uriAttempt.ok) return { ...uriAttempt, mode: 'file-uri' };
+    if (uploadMode === 'path') return { ...uriAttempt, mode: 'file-uri-failed' };
+    const pathAttempt = await byField(filePath, thumbPath || null);
+    if (pathAttempt && pathAttempt.ok) return { ...pathAttempt, mode: 'path' };
+  }
 
   const boundary = `----dlrelay${Math.random().toString(16).slice(2)}`;
   const size = statSync(filePath).size;
