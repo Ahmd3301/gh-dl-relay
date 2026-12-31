@@ -445,7 +445,10 @@ async function runTheDownload(s) {
       const now = Date.now();
       const elapsed = (now - lastSample.at) / 1000;
       if (elapsed >= 1) {
-        state.upload.speed = Math.max(0, Math.round((sent - lastSample.sent) / elapsed));
+        const rate = Math.round((sent - lastSample.sent) / elapsed);
+        // Keep the last real rate: the final frame would otherwise drop to 0
+        // and the line would lose its speed.
+        if (rate > 0) state.upload.speed = rate;
         lastSample = { at: now, sent };
       }
       state.upload.done = sent;
