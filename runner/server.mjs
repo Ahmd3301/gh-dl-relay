@@ -288,6 +288,15 @@ async function loadStreams(s, query) {
   await paintScreen(s);
 }
 
+// N_m3u8DL-RE ends a failure with a .NET stack trace; the line that says what
+// actually happened is above it.
+function downloadError(tail) {
+  const lines = String(tail || '').split('\n').map((line) => line.trim()).filter(Boolean);
+  const meaningful = lines.filter((line) => !/^at\s/.test(line) && !/MoveNext/.test(line) && !/^---\s*End of/.test(line) && !/^tput:/.test(line));
+  const error = meaningful.find((line) => /exception|error|failed|not found|forbidden|denied|unable/i.test(line));
+  return (error || meaningful.slice(-1)[0] || 'no output').slice(0, 300);
+}
+
 async function runTheDownload(s) {
   const workdir = `/tmp/dl-${Date.now()}`;
   let lastEdit = 0;
@@ -304,7 +313,7 @@ async function runTheDownload(s) {
   if (!result.file) {
     await tg('editMessageText', {
       chat_id: s.chatId, message_id: s.messageId,
-      text: `Download failed.\n---\n${(result.tail || '').split('\n').filter(Boolean).slice(-3).join('\n').slice(0, 300)}`,
+      text: `Download failed.\n---\n${downloadError(result.tail)}`,
     });
     sessions_delete(s.chatId);
     return;
@@ -375,7 +384,12 @@ async function handleMessage(message) {
   // that includes a value that looks like a URL: the Referer is usually one.
   // A new flow only starts when no step is waiting.
   const active = session(chatId);
-  if (active.step && !text.startsWith('/')) {
+  const looksLikeLink = DOWNLOAD_RE.test(text);
+  // A URL is the Referer's own answer, because the Referer usually is one.
+  // At any other step a URL is a new link: it starts a fresh flow and a fresh
+  // message, and the old screen is left alone.
+  const takesAsAnswer = active.step && !text.startsWith('/') && (!looksLikeLink || active.step === 'referer');
+  if (takesAsAnswer) {
     active.messageId = active.messageId || null;
     if (active.step === 'ua') { active.userAgent = text; active.step = 'referer'; }
     else if (active.step === 'referer') { active.referer = text; active.step = 'key'; }
