@@ -44,27 +44,27 @@ phase; nothing here downloads media.
 
 ## Telegram
 
-The bot is the front door for people; the Worker answers Telegram and the
-runner's local Bot API server does the heavy uploads.
+Two Telegram sessions receive the same updates, and each answers only its own
+half. That is what gives one reply per message.
 
-1. The bot token, `api_id` and `api_hash` are kept in the Worker's KV
-   namespace, never in this repository and never in a page. The Worker sends
-   nothing back that contains the token.
-2. The Worker receives updates at `POST /tg/webhook`, which only accepts a
-   request carrying the `X-Telegram-Bot-Api-Secret-Token` header set at
-   webhook registration. The first chat that talks to the bot claims it; every
-   other chat is ignored.
-3. Commands: `/start` (welcome and inline buttons), `/help`,
-   `/On GitHub`, `/Off GitHub`, `/testfile`.
-4. When a run is live, `runner/tg-setup.sh` pulls the bot settings from the
-   Worker over the tunnel, starts `aiogram/telegram-bot-api` in `--local` mode
-   on `127.0.0.1:8081`. That server sends files only: it is left with no
-   webhook and nothing polls it, so Telegram delivers every update to the
-   Worker and nowhere else. One update path, one answer.
-5. The local server lifts Telegram's 50 MB upload limit to 2000 MB.
-   `runner/tg-test.sh` generates a 60 MB file and sends it through the local
-   server to prove it; the same test is available from the bot as `/testfile`
-   and its result is visible at `GET /tg/status` on the runner hostname.
+- The Worker's webhook session answers **/On GitHub** and **/Off GitHub** and
+  nothing else. It drops every other update and forwards nothing.
+- The runner's local Bot API session answers everything else: /start, /help,
+  buttons, /testfile, and in the next phase the downloads, uploads and
+  progress edits. It ignores /On and /Off so a start or stop never happens
+  twice.
+- While the runner is down only /On answers. Nothing else replies, by design.
+
+How the runner gets its updates: the local Bot API server
+(`aiogram/telegram-bot-api`, `--local`, on 127.0.0.1:8081) registers a webhook
+pointing at the control server's `POST /tg/update`, guarded by the same
+`X-Telegram-Bot-Api-Secret-Token` header. The bot token, `api_id`, `api_hash`,
+the owner chat id and that secret are read from the Worker at
+`GET /bot/config`, over the tunnel, with the relay key.
+
+The local server also lifts Telegram's 50 MB upload limit to 2000 MB.
+`runner/tg-test.sh` generates a 60 MB file and sends it through the local
+server to prove it; `/testfile` runs the same test from the bot.
 
 ## Endpoints
 
