@@ -72,16 +72,29 @@ if ! docker run -d --name tgbotapi --network host \
   exit 0
 fi
 
-ME=""
-for _ in $(seq 1 60); do
-  ME="$(curl -sS --max-time 5 "http://127.0.0.1:${PORT}/bot${TOKEN}/getMe" 2>/dev/null || true)"
-  printf '%s' "$ME" | grep -q '"ok":true' && break
-  sleep 3
-done
+# In local mode the server logs in to Telegram on first start, and that can
+# take a few minutes on a cold runner. It is given time, and one restart.
+wait_for_getme() {
+  local tries="$1"
+  local answer=""
+  for _ in $(seq 1 "$tries"); do
+    answer="$(curl -sS --max-time 5 "http://127.0.0.1:${PORT}/bot${TOKEN}/getMe" 2>/dev/null || true)"
+    printf '%s' "$answer" | grep -q '"ok":true' && { printf '%s' "$answer"; return 0; }
+    sleep 3
+  done
+  return 1
+}
+ME="$(wait_for_getme 60 || true)"
+if ! printf '%s' "$ME" | grep -q '"ok":true'; then
+  echo "telegram: no getMe after 3 minutes; restarting the bot API container once"
+  docker restart tgbotapi >/dev/null 2>&1 || true
+  ME="$(wait_for_getme 80 || true)"
+fi
 if ! printf '%s' "$ME" | grep -q '"ok":true'; then
   echo "telegram: local Bot API server did not answer getMe"
-  docker logs --tail 40 tgbotapi 2>&1 | sed "s/${TOKEN}/<token>/g"
-  write_status '{"ok": false, "stage": "getMe", "error": "local server did not answer getMe"}'
+  DOCKER_TAIL="$(docker logs --tail 20 tgbotapi 2>&1 | sed "s/${TOKEN}/<token>/g" | tr '\n' ' ' | cut -c1-600)"
+  echo "$DOCKER_TAIL"
+  write_status "$(DOCKER_TAIL="$DOCKER_TAIL" python3 -c 'import json,os; print(json.dumps({"ok": False, "stage": "getMe", "error": "local server did not answer getMe", "docker_log": os.environ.get("DOCKER_TAIL", "")}))')"
   exit 0
 fi
 echo "telegram: local Bot API server answered getMe"
