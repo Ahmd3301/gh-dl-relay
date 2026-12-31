@@ -76,7 +76,7 @@ function screenFor(s) {
   }
   if (s.step === 'key') {
     return {
-      text: 'Send KEY:IV, or skip it.',
+      text: 'Key:KEYID',
       keyboard: { inline_keyboard: navRow([[{ text: 'Skip', callback_data: 'skip:key' }]], false) },
     };
   }
