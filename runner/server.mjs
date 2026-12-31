@@ -518,7 +518,7 @@ async function runTheDownload(s) {
   } catch (error) {
     uploaded = { ok: false, description: String(error.message || error) };
   }
-  const sendSeconds = Math.max(1, (Date.now() - sendStarted) / 1000);
+  const sendSeconds = Math.max(1, Math.round((Date.now() - sendStarted) / 1000));
   state.upload = { pct: 100, done: result.file.size, total: result.file.size, speed: Math.round(result.file.size / sendSeconds) };
   await paint(true);
   lastUpload.mode = (uploaded && uploaded.mode) || null;
