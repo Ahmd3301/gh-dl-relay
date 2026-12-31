@@ -125,12 +125,26 @@ if [ "$CLOUD_URL" != "${FRONT_URL}/tg/webhook" ] && [ -n "$WEBHOOK_SECRET" ]; th
 fi
 echo "telegram: cloud webhook: ${CLOUD_WEBHOOK} (${CLOUD_URL:-none})"
 
-TEST_JSON='{"ok": false, "error": "no owner chat id yet: send /start to the bot once"}'
-if [ -n "$OWNER_CHAT" ]; then
-  TEST_JSON="$(bash "$WORKDIR/runner/tg-test.sh" "$TOKEN" "$OWNER_CHAT" 2>/dev/null || echo '{"ok": false, "error": "test script failed"}')"
-fi
-echo "telegram: big file test: $(printf '%s' "$TEST_JSON" | python3 -c 'import json,sys
-d=json.load(sys.stdin); print(("ok" if d.get("ok") else "failed"), d.get("bytes"), d.get("error") or "")')"
+# The local server is checked without sending anything: a file dropped into
+# the chat on every start is noise nobody asked for. The big-file proof is
+# still there on demand, through /testfile60, /testfile100 and /testfile200.
+TEST_JSON="$(curl -sS --max-time 20 "http://127.0.0.1:${TG_PORT:-8081}/bot${TOKEN}/getMe" 2>/dev/null | python3 -c '
+import json, sys
+raw = sys.stdin.read()
+try:
+    data = json.loads(raw)
+except Exception:
+    print(json.dumps({"ok": False, "mode": "getMe", "error": raw[:200]})); raise SystemExit(0)
+result = data.get("result") or {}
+print(json.dumps({
+    "ok": bool(data.get("ok")),
+    "mode": "getMe",
+    "username": result.get("username"),
+    "error": None if data.get("ok") else str(data.get("description") or data)[:200],
+}))
+' || echo '{"ok": false, "mode": "getMe", "error": "local server did not answer"}')"
+echo "telegram: local server check: $(printf '%s' "$TEST_JSON" | python3 -c 'import json,sys
+d=json.load(sys.stdin); print(("ok" if d.get("ok") else "failed"), d.get("username") or "", d.get("error") or "")')"
 
 STATUS="$(BOT_USERNAME="$BOT_USERNAME" LOCAL_WEBHOOK="$LOCAL_WEBHOOK" LOCAL_WEBHOOK_DETAIL="$LOCAL_WEBHOOK_DETAIL" CLOUD_WEBHOOK="$CLOUD_WEBHOOK" TEST_JSON="$TEST_JSON" python3 - <<'PYSTATUS'
 import json, os
