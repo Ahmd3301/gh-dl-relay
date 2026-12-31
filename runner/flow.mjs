@@ -7,7 +7,26 @@
 // Steps: User-Agent -> Referer -> KEY:IV -> quality -> audio -> subtitles ->
 // Download or Delete. The headers and key feed N_m3u8DL-RE directly.
 import { spawn } from 'node:child_process';
-import { mkdirSync, readdirSync, statSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+// mp4decrypt (Bento4 1.6.0, Linux x86-64) is vendored in this repository
+// as base64 text under tools/, so no run ever downloads it. It is decoded
+// once per run into the temp directory under the name N_m3u8DL-RE looks
+// for; the bytes are a Linux ELF, not a Windows binary.
+let mp4decryptPath = null;
+function ensureMp4decrypt() {
+  if (mp4decryptPath && existsSync(mp4decryptPath)) return mp4decryptPath;
+  const here = dirname(fileURLToPath(import.meta.url));
+  const encoded = readFileSync(join(here, '..', 'tools', 'mp4decrypt.exe.b64'), 'utf8');
+  const target = join(tmpdir(), 'mp4decrypt.exe');
+  writeFileSync(target, Buffer.from(encoded, 'base64'));
+  chmodSync(target, 0o755);
+  mp4decryptPath = target;
+  return target;
+}
 
 const TICK = '✅';
 const CROSS = '❌';
@@ -272,7 +291,7 @@ export function buildArgs(s) {
   const args = [s.url, '--save-name', name, '-H', 'DNT: 1', '-H', 'Sec-GPC: 1', '-H', 'accept: /, application/vnd.t1c.int-1164'];
   if (s.userAgent) args.push('-H', `User-Agent: ${s.userAgent}`);
   if (s.referer) args.push('-H', `Referer: ${s.referer}`);
-  if (s.key) args.push('--key', s.key, '--decryption-binary-path', 'mp4decrypt.exe');
+  if (s.key) args.push('--key', s.key, '--decryption-binary-path', ensureMp4decrypt());
   const audio = s.audio[s.selectedAudio];
   // This build of N_m3u8DL-RE has no --audio-language; audio is chosen with
   // -sa, the same way video and subtitles are. Passing the other spelling
