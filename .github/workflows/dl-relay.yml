@@ -1,0 +1,169 @@
+name: DL relay
+
+# Started and stopped by the Worker at https://dl.binlab.qzz.io.
+# The run joins a fixed hostname over a Cloudflare Tunnel, serves a small
+# control server behind it, and closes itself before GitHub's 6 hour cap.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One relay at a time. A start while a run is live is refused by the
+# Worker before it ever reaches GitHub; this is the second line of defence.
+concurrency:
+  group: gh-dl-relay-singleton
+  cancel-in-progress: false
+
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    # Hard backstop under GitHub's 360 minute ceiling. The self-close below
+    # fires first at 5.5 hours.
+    timeout-minutes: 355
+    steps:
+      # The 5.5 hour counter starts here, when the run starts.
+      - name: Start clock
+        shell: bash
+        run: echo "START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      # Do not ask the unauthenticated GitHub API for the latest release:
+      # shared runner IPs hit its rate limit and the run dies before it
+      # starts. Pin a known-good version; a repository variable can
+      # override it without a code change.
+      - name: Resolve cloudflared release
+        id: cloudflared-version
+        shell: bash
+        env:
+          CLOUDFLARED_VERSION: ${{ vars.CLOUDFLARED_VERSION || '2026.12.2' }}
+        run: |
+          set -euo pipefail
+          case "$CLOUDFLARED_VERSION" in
+            [0-9][0-9][0-9][0-9].[0-9]*.[0-9]*) ;;
+            *) echo "Invalid CLOUDFLARED_VERSION: $CLOUDFLARED_VERSION"; exit 1 ;;
+          esac
+          echo "tag=$CLOUDFLARED_VERSION" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/cloudflared
+          key: ${{ runner.os }}-cloudflared-${{ steps.cloudflared-version.outputs.tag }}-linux-amd64
+
+      - name: Install cloudflared
+        shell: bash
+        env:
+          CLOUDFLARED_VERSION: ${{ steps.cloudflared-version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cloudflared"
+          if [ ! -x "$RUNNER_TEMP/cloudflared/cloudflared" ]; then
+            curl -fsSL --retry 3 --retry-delay 2 \
+              "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-amd64" \
+              -o "$RUNNER_TEMP/cloudflared/cloudflared" \
+            || curl -fsSL --retry 3 --retry-delay 2 \
+              "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" \
+              -o "$RUNNER_TEMP/cloudflared/cloudflared"
+            chmod 0755 "$RUNNER_TEMP/cloudflared/cloudflared"
+          fi
+          "$RUNNER_TEMP/cloudflared/cloudflared" --version
+
+      - name: Serve behind the tunnel until stopped
+        shell: bash
+        env:
+          RELAY_KEY: ${{ secrets.RELAY_KEY }}
+          TUNNEL_TOKEN: ${{ secrets.TUNNEL_TOKEN }}
+          NAMED_TUNNEL_URL: ${{ vars.NAMED_TUNNEL_URL || 'https://dl-run.binlab.qzz.io' }}
+          # 5.5 hours, counted from START_EPOCH in the first step.
+          RUNTIME_SECONDS: '19800'
+        run: |
+          set -euo pipefail
+          test -n "$RELAY_KEY" || { echo "Missing RELAY_KEY secret"; exit 1; }
+          test -n "$TUNNEL_TOKEN" || { echo "Missing TUNNEL_TOKEN secret"; exit 1; }
+          echo "::add-mask::$RELAY_KEY"
+          echo "::add-mask::$TUNNEL_TOKEN"
+
+          STOP_FLAG=/tmp/dl-stop-requested
+          rm -f "$STOP_FLAG"
+          DEADLINE=$(( START_EPOCH + RUNTIME_SECONDS ))
+          SERVER_PID=""
+          TUNNEL_PID=""
+
+          stop_pid() {
+            local pid="$1"
+            [ -n "$pid" ] || return 0
+            kill -INT "$pid" 2>/dev/null || true
+            for _ in $(seq 1 5); do
+              kill -0 "$pid" 2>/dev/null || break
+              sleep 1
+            done
+            kill -TERM "$pid" 2>/dev/null || true
+            kill -KILL "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+          }
+
+          cleanup() {
+            trap - EXIT
+            echo "cleanup: closing tunnel and control server"
+            stop_pid "$TUNNEL_PID"
+            stop_pid "$SERVER_PID"
+            echo "cleanup: done"
+          }
+          trap cleanup EXIT
+          trap 'exit 130' INT TERM
+
+          RELAY_KEY="$RELAY_KEY" RUN_ID="$GITHUB_RUN_ID" START_EPOCH="$START_EPOCH" \
+            RUNTIME_SECONDS="$RUNTIME_SECONDS" STOP_FLAG="$STOP_FLAG" \
+            node runner/server.mjs > server.log 2>&1 &
+          SERVER_PID=$!
+          for _ in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8080/health >/dev/null 2>&1 && break
+            kill -0 "$SERVER_PID" 2>/dev/null || { echo "control server exited during startup"; cat server.log; exit 1; }
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8080/health >/dev/null || { echo "control server health check failed"; cat server.log; exit 1; }
+          echo "control server healthy locally"
+
+          "$RUNNER_TEMP/cloudflared/cloudflared" tunnel --no-autoupdate run --token "$TUNNEL_TOKEN" > cloudflared.log 2>&1 &
+          TUNNEL_PID=$!
+
+          REGISTERED="false"
+          for _ in $(seq 1 60); do
+            grep -q "Registered tunnel connection" cloudflared.log && { REGISTERED="true"; break; }
+            kill -0 "$TUNNEL_PID" 2>/dev/null || { echo "cloudflared exited during startup"; tail -50 cloudflared.log; exit 1; }
+            sleep 2
+          done
+          [ "$REGISTERED" = "true" ] || { echo "tunnel did not register"; tail -50 cloudflared.log; exit 1; }
+          echo "tunnel registered; waiting for the public hostname to answer"
+
+          REACHABLE="false"
+          for _ in $(seq 1 45); do
+            CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "$NAMED_TUNNEL_URL/health" 2>/dev/null || echo 000)"
+            [ "$CODE" = "200" ] && { REACHABLE="true"; break; }
+            kill -0 "$TUNNEL_PID" 2>/dev/null || { echo "cloudflared exited before the hostname answered"; tail -50 cloudflared.log; exit 1; }
+            sleep 2
+          done
+          [ "$REACHABLE" = "true" ] || { echo "hostname $NAMED_TUNNEL_URL never answered"; tail -50 cloudflared.log; exit 1; }
+          echo "READY: $NAMED_TUNNEL_URL answers for run $GITHUB_RUN_ID"
+
+          while :; do
+            if [ -f "$STOP_FLAG" ]; then
+              echo "stop requested at $(cat "$STOP_FLAG"); shutting down"
+              break
+            fi
+            if [ "$(date +%s)" -ge "$DEADLINE" ]; then
+              echo "reached the 5.5 hour limit; shutting down"
+              break
+            fi
+            kill -0 "$SERVER_PID" 2>/dev/null || { echo "control server exited unexpectedly"; exit 1; }
+            kill -0 "$TUNNEL_PID" 2>/dev/null || { echo "cloudflared exited unexpectedly"; exit 1; }
+            sleep 2
+          done
+          echo "relay finished cleanly"
