@@ -49,13 +49,21 @@ echo "::add-mask::$API_HASH"
 echo "telegram: bot settings loaded from the Worker"
 
 mkdir -p /tmp/tgdata
+IMAGE="${TG_IMAGE:-aiogram/telegram-bot-api:latest}"
+echo "telegram: pulling $IMAGE"
+if ! docker pull "$IMAGE" > tg-docker.log 2>&1; then
+  echo "telegram: docker pull failed"
+  tail -20 tg-docker.log
+  write_status '{"ok": false, "stage": "docker_pull", "error": "could not pull the Bot API server image"}'
+  exit 0
+fi
 docker rm -f tgbotapi >/dev/null 2>&1 || true
 if ! docker run -d --name tgbotapi --network host \
   -e TELEGRAM_API_ID="$API_ID" \
   -e TELEGRAM_API_HASH="$API_HASH" \
-  -v /tmp/tgdata:/tmp/tgdata \
-  tdlib/telegram-bot-api:latest \
-  --local --http-port="$PORT" --dir=/tmp/tgdata > tg-docker.log 2>&1; then
+  -v /tmp/tgdata:/var/lib/telegram-bot-api \
+  "$IMAGE" \
+  --local --http-port="$PORT" >> tg-docker.log 2>&1; then
   echo "telegram: docker run failed"
   tail -30 tg-docker.log
   write_status '{"ok": false, "stage": "docker", "error": "docker run failed"}'
