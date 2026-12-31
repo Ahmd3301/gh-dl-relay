@@ -81,6 +81,7 @@ jobs:
           RELAY_KEY: ${{ secrets.RELAY_KEY }}
           TUNNEL_TOKEN: ${{ secrets.TUNNEL_TOKEN }}
           NAMED_TUNNEL_URL: ${{ vars.NAMED_TUNNEL_URL || 'https://dl-run.binlab.qzz.io' }}
+          FRONT_URL: ${{ vars.FRONT_URL || 'https://dl.binlab.qzz.io' }}
           # 5.5 hours, counted from START_EPOCH in the first step.
           RUNTIME_SECONDS: '19800'
         run: |
@@ -90,6 +91,7 @@ jobs:
           echo "::add-mask::$RELAY_KEY"
           echo "::add-mask::$TUNNEL_TOKEN"
 
+          TG_STATUS=/tmp/tg-status.json
           STOP_FLAG=/tmp/dl-stop-requested
           rm -f "$STOP_FLAG"
           DEADLINE=$(( START_EPOCH + RUNTIME_SECONDS ))
@@ -152,6 +154,11 @@ jobs:
           done
           [ "$REACHABLE" = "true" ] || { echo "hostname $NAMED_TUNNEL_URL never answered"; tail -50 cloudflared.log; exit 1; }
           echo "READY: $NAMED_TUNNEL_URL answers for run $GITHUB_RUN_ID"
+
+          # Telegram: local Bot API server (uploads up to 2 GB) plus the
+          # proof that a file above the cloud 50 MB limit goes through.
+          # A failure here must not take the control path down.
+          TG_STATUS="$TG_STATUS" bash runner/tg-setup.sh "$FRONT_URL" /tmp/tg-status.json || echo "telegram setup failed; see the log above"
 
           while :; do
             if [ -f "$STOP_FLAG" ]; then
