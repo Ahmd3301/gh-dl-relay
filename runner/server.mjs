@@ -213,6 +213,7 @@ print(json.dumps({
     "tunnel": procs("cloudflared tunnel"),
     "botapi": procs("telegram-bot-api"),
     "downloads_mb": round(dl / 1e6),
+    "botapi_config": subprocess.run(["docker", "inspect", "--format", "{{json .Config.Entrypoint}} {{json .Config.Cmd}} {{json .Mounts}}", "tgbotapi"], capture_output=True, text=True).stdout.strip()[:900],
 }))'`;
 
 const lastDetails = new Map();
