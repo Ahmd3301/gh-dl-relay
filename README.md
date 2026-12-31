@@ -68,6 +68,29 @@ through the local server; `/testfile60`, `/testfile100` and `/testfile200`
 run it from the bot. The token reaches the script through its environment,
 never on a command line.
 
+## The download flow
+
+`runner/flow.mjs` owns it, and one message carries the whole thing: every
+step edits that message, and every screen has inline Back and Refresh.
+
+1. A link starts it. The first screen asks for the User-Agent, with Skip.
+2. Then the Referer, with Skip.
+3. Then `KEY:IV`, with Skip.
+4. Qualities read from the manifest, each with a cross that becomes a tick
+   when tapped. Continue refuses to move until one is ticked.
+5. Audio tracks the same way.
+6. Captions, with Skip.
+7. Download or Delete.
+
+Download runs `N_m3u8DL-RE` with the headers and key the person typed, the
+audio language and subtitle format they chose, and
+`-M format=mp4:skip_sub=...`. The same message then shows Downloading with
+yt-dlp's - no, with N_m3u8DL-RE's own percentage, then Uploading with a bar
+built from the bytes actually streamed to the local Bot API server. A file
+over Telegram's 2000 MB ceiling is refused before the upload with a message
+saying to pick a lower quality, and an upload failure is written to the same
+message instead of leaving it at 0%.
+
 ## Endpoints
 
 Public:
