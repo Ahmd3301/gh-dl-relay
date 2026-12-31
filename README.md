@@ -50,8 +50,8 @@ half. That is what gives one reply per message.
 - The Worker's webhook session answers **/On GitHub** and **/Off GitHub** and
   nothing else. It drops every other update and forwards nothing.
 - The runner's local Bot API session answers everything else: /start, /help,
-  buttons, /testfile, and in the next phase the downloads, uploads and
-  progress edits. It ignores /On and /Off so a start or stop never happens
+  buttons, /testfile60, /testfile100, /testfile200, and in the next phase the
+  downloads, uploads and progress edits. It ignores /On and /Off so a start or stop never happens
   twice.
 - While the runner is down only /On answers. Nothing else replies, by design.
 
@@ -63,8 +63,10 @@ the owner chat id and that secret are read from the Worker at
 `GET /bot/config`, over the tunnel, with the relay key.
 
 The local server also lifts Telegram's 50 MB upload limit to 2000 MB.
-`runner/tg-test.sh` generates a 60 MB file and sends it through the local
-server to prove it; `/testfile` runs the same test from the bot.
+`runner/tg-test.sh` generates a file of the requested size and sends it
+through the local server; `/testfile60`, `/testfile100` and `/testfile200`
+run it from the bot. The token reaches the script through its environment,
+never on a command line.
 
 ## Endpoints
 
