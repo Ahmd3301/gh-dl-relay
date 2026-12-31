@@ -12,7 +12,7 @@ import { createServer } from 'node:http';
 import { timingSafeEqual } from 'node:crypto';
 import { writeFileSync, readFileSync } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
-import { startSession, hasSession, session, screenFor, probe, runDownload, progressText as flowProgress, BACK, parseLine, keyFault, markDone, advance, allSessions } from './flow.mjs';
+import { startSession, hasSession, session, screenFor, probe, runDownload, progressText as flowProgress, progressBlocks, BACK, parseLine, keyFault, markDone, advance, allSessions } from './flow.mjs';
 import { statSync, createReadStream, mkdirSync, readdirSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -164,6 +164,10 @@ const lastDetails = new Map();
 // The last upload this run sent, for the state endpoint below: it carries what
 // Telegram recorded for the video, which is how the length is checked.
 let lastUpload = null;
+// The exact text of the progress message as it was last painted, so the state
+// endpoint can show what the chat is showing.
+let lastProgress = null;
+let lastThumbAt = null;
 
 async function editScreen(chatId, query, text, keyboard) {
   const messageId = query.message ? query.message.message_id : null;
@@ -294,7 +298,7 @@ async function handleFlowCallback(chatId, query, data) {
   }
   if (data === 'dl') {
     s.step = 'downloading';
-    await editScreen(chatId, query, flowProgress('Downloading', 0));
+    await editScreen(chatId, query, progressBlocks({ video: { pct: 0 } }));
     await runTheDownload(s);
     return true;
   }
@@ -369,17 +373,35 @@ function detailLines(tail) {
 
 async function runTheDownload(s) {
   const workdir = `/tmp/dl-${Date.now()}`;
+  // One message carries all three stages: the video download, the audio
+  // download and the upload. Each block keeps its last figures while the next
+  // stage runs, and a stage that never ran is simply absent.
+  const state = { video: null, audio: null, subs: null, upload: null };
   let lastEdit = 0;
-  const paint = async (stage, pct) => {
+  let lastStage = null;
+  const paint = async (force = false) => {
     const now = Date.now();
-    if (now - lastEdit < 5000) return;
+    if (!force && now - lastEdit < 5000) return;
     lastEdit = now;
-    await tg('editMessageText', {
-      chat_id: s.chatId, message_id: s.messageId,
-      text: flowProgress(stage, Math.max(0, Math.min(100, pct))),
-    });
+    const text = progressBlocks(state);
+    lastProgress = text;
+    await tg('editMessageText', { chat_id: s.chatId, message_id: s.messageId, text });
   };
-  const result = await runDownload(s, workdir, (pct) => paint('Downloading', pct));
+  const onStage = (status) => {
+    if (!status || !status.stage) return;
+    if (lastStage && lastStage !== status.stage && state[lastStage]) state[lastStage].pct = 100;
+    lastStage = status.stage;
+    const previous = state[status.stage] || {};
+    state[status.stage] = {
+      pct: status.pct === null || status.pct === undefined ? previous.pct || 0 : status.pct,
+      done: status.done === null || status.done === undefined ? previous.done : status.done,
+      total: status.total === null || status.total === undefined ? previous.total : status.total,
+      speed: status.speed === null || status.speed === undefined ? previous.speed : status.speed,
+    };
+    paint();
+  };
+  await paint(true);
+  const result = await runDownload(s, workdir, onStage);
   s.lastDetail = detailLines(result.tail);
   lastDetails.set(String(s.chatId), s.lastDetail);
   if (!result.file) {
@@ -400,14 +422,28 @@ async function runTheDownload(s) {
     return;
   }
 
-  await tg('editMessageText', { chat_id: s.chatId, message_id: s.messageId, text: flowProgress('Uploading', 0) });
+  // The upload's numbers are the bytes actually written to the request and the
+  // measured rate between two of them, not an estimate.
+  state.upload = { pct: 0, done: 0, total: result.file.size, speed: 0 };
   lastEdit = 0;
   let uploaded = null;
-  const thumb = await makeThumbnail(result.file.path);
   const media = await probeMedia(result.file.path);
-  lastUpload = { size: result.file.size, media, at: new Date().toISOString() };
+  const thumb = await makeThumbnail(result.file.path, media && media.duration);
+  lastUpload = { size: result.file.size, media, thumb: Boolean(thumb), at: new Date().toISOString() };
+  let lastSample = { at: Date.now(), sent: 0 };
   try {
-    uploaded = await uploadVideo(s.chatId, result.file.path, (sent, total) => paint('Uploading', (sent / total) * 100), thumb, media);
+    uploaded = await uploadVideo(s.chatId, result.file.path, (sent, total) => {
+      const now = Date.now();
+      const elapsed = (now - lastSample.at) / 1000;
+      if (elapsed >= 1) {
+        state.upload.speed = Math.max(0, Math.round((sent - lastSample.sent) / elapsed));
+        lastSample = { at: now, sent };
+      }
+      state.upload.done = sent;
+      state.upload.total = total;
+      state.upload.pct = total ? (sent / total) * 100 : 0;
+      paint();
+    }, thumb, media);
   } catch (error) {
     uploaded = { ok: false, description: String(error.message || error) };
   }
@@ -878,10 +914,9 @@ function probeMedia(filePath) {
   });
 }
 
-function makeThumbnail(filePath) {
-  const thumb = `${filePath}.thumb.jpg`;
+function grabFrame(filePath, at, thumb) {
   return new Promise((resolve) => {
-    const child = spawn('ffmpeg', ['-y', '-ss', '1', '-i', filePath, '-frames:v', '1', '-vf', 'scale=320:-2', thumb], { stdio: 'ignore' });
+    const child = spawn('ffmpeg', ['-y', '-ss', String(at), '-i', filePath, '-frames:v', '1', '-vf', 'scale=320:-2', thumb], { stdio: 'ignore' });
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       resolve(null);
@@ -899,6 +934,23 @@ function makeThumbnail(filePath) {
       resolve(null);
     });
   });
+}
+
+// The frame that shows the video best is halfway through it: one seek and one
+// decoded frame, no scanning. Without a duration it falls back to the first
+// second, which is what it did before.
+async function makeThumbnail(filePath, duration) {
+  const thumb = `${filePath}.thumb.jpg`;
+  if (duration && duration > 2) {
+    const at = Math.floor(duration / 2);
+    const middle = await grabFrame(filePath, at, thumb);
+    if (middle) {
+      lastThumbAt = at;
+      return middle;
+    }
+  }
+  lastThumbAt = 1;
+  return grabFrame(filePath, 1, thumb);
 }
 
 async function uploadVideo(chatId, filePath, onProgress, thumbPath, media) {
@@ -1063,7 +1115,7 @@ const server = createServer((req, res) => {
           messageId: s.messageId || null,
         };
       }
-      return send(res, 200, { ok: true, sessions, lastUpload });
+      return send(res, 200, { ok: true, sessions, lastUpload, progress: lastProgress, thumbAt: lastThumbAt });
     }
 
     if (url.pathname === '/tg/pending') {
