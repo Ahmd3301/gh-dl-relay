@@ -62,16 +62,19 @@ const server = createServer((req, res) => {
       if (!keyMatches(RELAY_KEY, req.headers['x-relay-key'])) {
         return send(res, 401, { ok: false, error: 'unauthorized' });
       }
-      try {
-        const configResponse = await fetch(`${FRONT_URL}/bot/config`, { headers: { 'x-relay-key': RELAY_KEY } });
-        const config = await configResponse.json();
-        const response = await fetch(`http://127.0.0.1:8081/bot${config.token}/getWebhookInfo`);
-        const data = await response.json();
-        const result = data.result || {};
-        return send(res, 200, { ok: true, pending: result.pending_update_count, webhook_url: result.url || '' });
-      } catch (error) {
-        return send(res, 500, { ok: false, error: String(error.message || error) });
-      }
+      (async () => {
+        try {
+          const configResponse = await fetch(`${FRONT_URL}/bot/config`, { headers: { 'x-relay-key': RELAY_KEY } });
+          const config = await configResponse.json();
+          const response = await fetch(`http://127.0.0.1:8081/bot${config.token}/getWebhookInfo`);
+          const data = await response.json();
+          const result = data.result || {};
+          send(res, 200, { ok: true, pending: result.pending_update_count, webhook_url: result.url || '' });
+        } catch (error) {
+          send(res, 500, { ok: false, error: String(error.message || error) });
+        }
+      })();
+      return undefined;
     }
 
     // Telegram side: what the local Bot API server setup found. Behind the
