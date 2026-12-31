@@ -340,7 +340,8 @@ function plainReason(tail) {
   if (/\b403\b|Forbidden/i.test(text)) return 'The site refused the request (403). The Referer or the User-Agent is probably not what it wants.';
   if (/\b404\b|Not Found/i.test(text)) return 'The link answered 404: the address is wrong or the video is gone.';
   if (/\b401\b|Unauthorized/i.test(text)) return 'The link answered 401: it needs a valid key or header.';
-  if (/decrypt|AES|CENC|Widevine|key/i.test(text)) return 'It downloaded but could not decrypt: the key does not match this stream.';
+  if (/mp4decrypt/i.test(text)) return 'It needs mp4decrypt to decrypt this stream, and the runner does not have it.';
+  if (/decrypt|AES|CENC|Widevine/i.test(text)) return 'It downloaded but could not decrypt: the key does not match this stream.';
   if (/timeout|timed out/i.test(text)) return 'The download timed out before it finished.';
   if (/resolve|No such host|Name or service/i.test(text)) return 'The address could not be resolved.';
   if (/SSL|TLS|certificate/i.test(text)) return 'The connection failed its TLS check.';
