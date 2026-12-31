@@ -160,6 +160,61 @@ async function runTestFile(chatId, sizeMb) {
 
 // The failure detail outlives the flow session: pressing Details happens
 // after the session is cleared, and the button must never be silent.
+const SYS_SCRIPT = `python3 -c '
+import glob, json, os, subprocess
+
+def kb(name):
+    for line in open("/proc/meminfo"):
+        if line.startswith(name):
+            return int(line.split()[1])
+    return 0
+
+st = os.statvfs("/")
+total = st.f_blocks * st.f_frsize / 1e9
+free = st.f_bavail * st.f_frsize / 1e9
+load = open("/proc/loadavg").read().split()[:3]
+uptime = float(open("/proc/uptime").read().split()[0])
+
+def procs(pattern):
+    pids = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True).stdout.split()
+    rows = []
+    for pid in pids[:6]:
+        try:
+            stat = open("/proc/" + pid + "/stat").read().split()
+            ticks = (int(stat[13]) + int(stat[14])) / os.sysconf("SC_CLK_TCK")
+            info = {}
+            for line in open("/proc/" + pid + "/status"):
+                if line.startswith(("VmRSS", "Threads")):
+                    info[line.split(":")[0]] = line.split()[1]
+            cmd = open("/proc/" + pid + "/cmdline").read().replace(chr(0), " ").strip()[:110]
+            rows.append({"pid": int(pid), "cpu_s": round(ticks, 1), "cpu_pct_avg": round(ticks / max(uptime, 1) * 100, 1), "rss_mb": round(int(info.get("VmRSS", 0)) / 1024, 1), "threads": int(info.get("Threads", 0)), "cmd": cmd})
+        except Exception:
+            pass
+    return rows
+
+dl = 0
+for root_dir in glob.glob("/tmp/dl-*"):
+    for base, _dirs, files in os.walk(root_dir):
+        for name in files:
+            try:
+                dl += os.path.getsize(os.path.join(base, name))
+            except Exception:
+                pass
+print(json.dumps({
+    "cores": os.cpu_count(),
+    "mem_total_mb": round(kb("MemTotal") / 1024),
+    "mem_available_mb": round(kb("MemAvailable") / 1024),
+    "load_1_5_15": load,
+    "disk_total_gb": round(total, 1),
+    "disk_free_gb": round(free, 1),
+    "uptime_s": round(uptime),
+    "server": procs("runner/server.mjs"),
+    "downloader": procs("N_m3u8DL-RE"),
+    "tunnel": procs("cloudflared tunnel"),
+    "botapi": procs("telegram-bot-api"),
+    "downloads_mb": round(dl / 1e6),
+}))'`;
+
 const lastDetails = new Map();
 // The last upload this run sent, for the state endpoint below: it carries what
 // Telegram recorded for the video, which is how the length is checked.
@@ -1114,6 +1169,23 @@ const server = createServer((req, res) => {
 
     // What Telegram has queued for the local session: it should stay at zero,
     // because the local session delivers through its webhook, not a queue.
+    // What this runner actually has and what it is using right now, read from
+    // the machine itself rather than from a published spec.
+    if (url.pathname === '/sys') {
+      if (!keyMatches(RELAY_KEY, req.headers['x-relay-key'])) {
+        return send(res, 401, { ok: false, error: 'unauthorized' });
+      }
+      execFile('bash', ['-c', SYS_SCRIPT], { timeout: 20000 }, (error, stdout, stderr) => {
+        if (error) return send(res, 500, { ok: false, error: String(stderr || error.message).slice(0, 300) });
+        try {
+          return send(res, 200, { ok: true, ...JSON.parse(stdout) });
+        } catch {
+          return send(res, 200, { ok: true, raw: String(stdout).slice(0, 1000) });
+        }
+      });
+      return undefined;
+    }
+
     if (url.pathname === '/tg/state') {
       if (!keyMatches(RELAY_KEY, req.headers['x-relay-key'])) {
         return send(res, 401, { ok: false, error: 'unauthorized' });
