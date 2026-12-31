@@ -168,6 +168,7 @@ let lastUpload = null;
 // endpoint can show what the chat is showing.
 let lastProgress = null;
 let lastThumbAt = null;
+let lastScreen = null;
 
 async function editScreen(chatId, query, text, keyboard) {
   const messageId = query.message ? query.message.message_id : null;
@@ -409,6 +410,7 @@ async function runTheDownload(s) {
     state[lastStage].pct = 100;
     await paint(true);
   }
+  lastScreen = result.screen || null;
   s.lastDetail = detailLines(result.tail);
   lastDetails.set(String(s.chatId), s.lastDetail);
   if (!result.file) {
@@ -1128,7 +1130,7 @@ const server = createServer((req, res) => {
           messageId: s.messageId || null,
         };
       }
-      return send(res, 200, { ok: true, sessions, lastUpload, progress: lastProgress, thumbAt: lastThumbAt });
+      return send(res, 200, { ok: true, sessions, lastUpload, progress: lastProgress, thumbAt: lastThumbAt, screen: lastScreen });
     }
 
     if (url.pathname === '/tg/pending') {
