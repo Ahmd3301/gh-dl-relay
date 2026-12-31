@@ -170,6 +170,21 @@ async function editScreen(chatId, query, text, keyboard) {
   });
 }
 
+// The typed-answer steps each get their own message; the button screens edit
+// the message they came from.
+async function showStep(s, asNewMessage) {
+  if (!asNewMessage) return paintScreen(s);
+  const screen = screenFor(s);
+  const sent = await tg('sendMessage', {
+    chat_id: s.chatId,
+    text: screen.text,
+    disable_web_page_preview: true,
+    reply_markup: screen.keyboard,
+  });
+  if (sent && sent.result) s.messageId = sent.result.message_id;
+  return sent;
+}
+
 async function paintScreen(s) {
   const screen = screenFor(s);
   const payload = {
@@ -222,8 +237,8 @@ async function handleFlowCallback(chatId, query, data) {
   }
   if (data.startsWith('skip:')) {
     const which = data.split(':')[1];
-    if (which === 'ua') { s.userAgent = ''; s.step = 'referer'; }
-    if (which === 'referer') { s.referer = ''; s.step = 'key'; }
+    if (which === 'ua') { s.userAgent = ''; s.step = 'referer'; await showStep(s, true); return true; }
+    if (which === 'referer') { s.referer = ''; s.step = 'key'; await showStep(s, true); return true; }
     if (which === 'key') { s.key = ''; s.step = 'quality'; await loadStreams(s, query); return true; }
     if (which === 'subs') { s.selectedSubs = null; s.step = 'confirm'; }
     await paintScreen(s);
@@ -391,9 +406,9 @@ async function handleMessage(message) {
   const takesAsAnswer = active.step && !text.startsWith('/') && (!looksLikeLink || active.step === 'referer');
   if (takesAsAnswer) {
     active.messageId = active.messageId || null;
-    if (active.step === 'ua') { active.userAgent = text; active.step = 'referer'; }
-    else if (active.step === 'referer') { active.referer = text; active.step = 'key'; }
-    else if (active.step === 'key') { active.key = text; active.step = 'quality'; await loadStreams(active, null); return; }
+    if (active.step === 'ua') { active.userAgent = text; active.step = 'referer'; await showStep(active, true); return; }
+    if (active.step === 'referer') { active.referer = text; active.step = 'key'; await showStep(active, true); return; }
+    if (active.step === 'key') { active.key = text; active.step = 'quality'; await loadStreams(active, null); return; }
     await paintScreen(active);
     return;
   }
