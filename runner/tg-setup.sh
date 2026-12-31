@@ -86,11 +86,16 @@ echo "telegram: local Bot API server answered getMe"
 BOT_USERNAME="$(printf '%s' "$ME" | python3 -c 'import json,sys
 print((json.load(sys.stdin).get("result") or {}).get("username",""))')"
 
-# Sending only: make sure this session holds no webhook at all.
-LOCAL_HOOK="$(curl -sS --max-time 20 -X POST "http://127.0.0.1:${PORT}/bot${TOKEN}/deleteWebhook" 2>/dev/null || true)"
-LOCAL_WEBHOOK="unknown"
-printf '%s' "$LOCAL_HOOK" | grep -q '"ok":true' && LOCAL_WEBHOOK="none"
-echo "telegram: local server webhook state: ${LOCAL_WEBHOOK}"
+# The runner answers everything except /On and /Off, so this session points
+# Telegram at the control server on loopback. The Worker's own session gets
+# the same update and drops it, which is what keeps one reply per message.
+LOCAL_HOOK="$(curl -sS --max-time 20 -X POST "http://127.0.0.1:${PORT}/bot${TOKEN}/setWebhook" \
+  -d "url=http://127.0.0.1:${CONTROL_PORT:-8080}/tg/update" \
+  -d "secret_token=${WEBHOOK_SECRET}" \
+  -d 'allowed_updates=["message","callback_query"]' 2>/dev/null || true)"
+LOCAL_WEBHOOK="failed"
+printf '%s' "$LOCAL_HOOK" | grep -q '"ok":true' && LOCAL_WEBHOOK="loopback"
+echo "telegram: local session webhook: ${LOCAL_WEBHOOK}"
 
 # Guard against drift: the cloud session must keep pointing at the Worker.
 CLOUD_HOOK="$(curl -sS --max-time 20 "https://api.telegram.org/bot${TOKEN}/getWebhookInfo" 2>/dev/null || true)"
