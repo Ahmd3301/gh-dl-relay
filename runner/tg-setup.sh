@@ -61,6 +61,7 @@ docker rm -f tgbotapi >/dev/null 2>&1 || true
 if ! docker run -d --name tgbotapi --network host \
   -e TELEGRAM_API_ID="$API_ID" \
   -e TELEGRAM_API_HASH="$API_HASH" \
+  -e TELEGRAM_LOCAL=1 \
   -v /tmp/tgdata:/var/lib/telegram-bot-api \
   -v /tmp:/tmp \
   "$IMAGE" \
