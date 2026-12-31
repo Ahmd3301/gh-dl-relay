@@ -76,19 +76,29 @@ jobs:
           fi
           "$RUNNER_TEMP/cloudflared/cloudflared" --version
 
-      # The download phase runs yt-dlp inside the runner. The standalone
-      # binary, because pip refuses to install into the system Python on
-      # Ubuntu 24.04 (externally managed environment).
-      - name: Install yt-dlp and ffmpeg
+      # The download phase runs N_m3u8DL-RE inside the runner. It is cached
+      # between runs so it is never downloaded twice for the same version.
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/nm3u8dl
+          key: ${{ runner.os }}-nm3u8dl-${{ vars.NM3U8DL_VERSION || 'latest' }}
+
+      - name: Install N_m3u8DL-RE and ffmpeg
         shell: bash
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 --retry-delay 2 \
-            https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp \
-            -o "$RUNNER_TEMP/yt-dlp"
-          chmod 0755 "$RUNNER_TEMP/yt-dlp"
-          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
-          "$RUNNER_TEMP/yt-dlp" --version
+          mkdir -p "$RUNNER_TEMP/nm3u8dl"
+          if [ ! -x "$RUNNER_TEMP/nm3u8dl/N_m3u8DL-RE" ]; then
+            URL="$(curl -fsSL https://api.github.com/repos/nilaoda/N_m3u8DL-RE/releases/latest \
+              | python3 -c "import json,sys
+d=json.load(sys.stdin)
+print(next(a['browser_download_url'] for a in d['assets'] if 'linux-x64' in a['name']))")"
+            curl -fsSL --retry 3 --retry-delay 2 "$URL" -o /tmp/nm3u8dl.tar.gz
+            tar -xzf /tmp/nm3u8dl.tar.gz -C "$RUNNER_TEMP/nm3u8dl"
+          fi
+          chmod 0755 "$RUNNER_TEMP/nm3u8dl/N_m3u8DL-RE"
+          echo "$RUNNER_TEMP/nm3u8dl" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/nm3u8dl/N_m3u8DL-RE" --version
           # ffmpeg is not preinstalled on ubuntu-latest any more; the merge
           # step needs it to produce a single mp4.
           if ! command -v ffmpeg >/dev/null 2>&1; then
