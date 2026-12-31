@@ -136,9 +136,15 @@ function screenFor(s) {
 
 // ---- manifest reading ------------------------------------------------------
 
+// HLS writes some attributes unquoted (RESOLUTION=224x100, TYPE=AUDIO) and
+// some quoted (LANGUAGE="en"); both have to be read, or the manifest looks
+// empty and every quality collapses to 0k.
 function attributes(tag) {
   const out = {};
-  for (const match of tag.matchAll(/([A-Za-z0-9-]+)="([^"]*)"/g)) out[match[1]] = match[2];
+  for (const match of tag.matchAll(/([A-Za-z0-9-]+)=("[^"]*"|[^,]*)/g)) {
+    const raw = match[2];
+    out[match[1]] = raw.startsWith('"') ? raw.slice(1, -1) : raw.trim();
+  }
   return out;
 }
 
@@ -205,11 +211,17 @@ function parseHls(text) {
     const a = attributes(match[1]);
     const resolution = a.RESOLUTION || '';
     const height = Number((resolution.split('x')[1] || 0));
-    qualities.push({ label: height ? `${height}p` : `${Math.round(Number(a.BANDWIDTH || 0) / 1000)}k`, id: match[2].trim(), height, bandwidth: Number(a.BANDWIDTH || 0) });
+    // A variant with no resolution is audio-only; it is not a quality choice.
+    if (!height) continue;
+    qualities.push({ label: `${height}p`, id: match[2].trim(), height, bandwidth: Number(a.BANDWIDTH || 0) });
   }
   for (const match of text.matchAll(/#EXT-X-MEDIA:([^\n]+)/g)) {
     const a = attributes(match[1]);
-    if ((a.TYPE || '').toUpperCase() === 'AUDIO') audio.push({ label: a.LANGUAGE || a.NAME || 'audio', id: a['GROUP-ID'] || '', lang: a.LANGUAGE || '' });
+    if ((a.TYPE || '').toUpperCase() === 'AUDIO') {
+      const name = a.NAME || a.LANGUAGE || 'audio';
+      const group = a['GROUP-ID'] || '';
+      audio.push({ label: group ? `${name} (${group})` : name, id: group, lang: a.LANGUAGE || '' });
+    }
     if ((a.TYPE || '').toUpperCase() === 'SUBTITLES') subs.push({ label: a.LANGUAGE || a.NAME || 'captions', id: a['GROUP-ID'] || '', lang: a.LANGUAGE || '' });
   }
   const unique = (list, keyFn) => {
