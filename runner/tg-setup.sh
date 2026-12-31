@@ -62,6 +62,7 @@ if ! docker run -d --name tgbotapi --network host \
   -e TELEGRAM_API_ID="$API_ID" \
   -e TELEGRAM_API_HASH="$API_HASH" \
   -v /tmp/tgdata:/var/lib/telegram-bot-api \
+  -v /tmp:/tmp \
   "$IMAGE" \
   --local --http-port="$PORT" >> tg-docker.log 2>&1; then
   echo "telegram: docker run failed"
