@@ -53,27 +53,31 @@ function progressText(stage, pct) {
   return `${stage}\n---\n[${bar(pct)}] ${Math.round(pct)}%\n---`;
 }
 
-function navRow(extra = []) {
-  return [...extra, [{ text: BACK, callback_data: 'nav:back' }, { text: REFRESH, callback_data: 'nav:refresh' }]];
+// Screens that wait for a typed answer carry Back only: there is nothing to
+// refresh before the link has been read.
+function navRow(extra = [], refresh = true) {
+  return [...extra, refresh
+    ? [{ text: BACK, callback_data: 'nav:back' }, { text: REFRESH, callback_data: 'nav:refresh' }]
+    : [{ text: BACK, callback_data: 'nav:back' }]];
 }
 
 function screenFor(s) {
   if (s.step === 'ua') {
     return {
       text: 'Send the User-Agent header, or skip it.',
-      keyboard: { inline_keyboard: navRow([[{ text: 'Skip', callback_data: 'skip:ua' }]]) },
+      keyboard: { inline_keyboard: navRow([[{ text: 'Skip', callback_data: 'skip:ua' }]], false) },
     };
   }
   if (s.step === 'referer') {
     return {
       text: 'Send the Referer header, or skip it.',
-      keyboard: { inline_keyboard: navRow([[{ text: 'Skip', callback_data: 'skip:referer' }]]) },
+      keyboard: { inline_keyboard: navRow([[{ text: 'Skip', callback_data: 'skip:referer' }]], false) },
     };
   }
   if (s.step === 'key') {
     return {
       text: 'Send KEY:IV, or skip it.',
-      keyboard: { inline_keyboard: navRow([[{ text: 'Skip', callback_data: 'skip:key' }]]) },
+      keyboard: { inline_keyboard: navRow([[{ text: 'Skip', callback_data: 'skip:key' }]], false) },
     };
   }
   if (s.step === 'quality') {
