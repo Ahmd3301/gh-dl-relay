@@ -503,6 +503,7 @@ async function runTheDownload(s) {
   const sendSeconds = Math.max(1, (Date.now() - sendStarted) / 1000);
   state.upload = { pct: 100, done: result.file.size, total: result.file.size, speed: Math.round(result.file.size / sendSeconds) };
   await paint(true);
+  lastUpload.mode = (uploaded && uploaded.mode) || null;
   lastUpload.ok = Boolean(uploaded && uploaded.ok);
   lastUpload.description = (uploaded && uploaded.description) || null;
   lastUpload.messageId = uploaded && uploaded.result ? uploaded.result.message_id : null;
@@ -1009,12 +1010,19 @@ async function makeThumbnail(filePath, duration) {
   return grabFrame(filePath, 1, thumb);
 }
 
-// The local Bot API server reads the file from disk itself when a form field
-// carries its path instead of file bytes, so node neither reads the file nor
-// holds it in memory: the bytes go from disk to Telegram once, not twice.
+// Three ways to hand the file over, best first:
+//   1. a form field carrying a file:// path - the local server reads the file
+//      itself, so node never holds it;
+//   2. the same field with a bare path, for builds that want it that way;
+//   3. streaming the bytes through node, which always works but copies the
+//      file through memory.
+// The path forms only work when the server runs in local mode and the file is
+// visible inside its container.
 async function uploadVideo(chatId, filePath, onProgress, thumbPath, media) {
   const config = await botConfig();
-  const send = async (videoValue, thumbValue) => {
+  const url = `http://127.0.0.1:${TG_PORT}/bot${config.token}/sendVideo`;
+
+  const byField = async (videoValue, thumbValue) => {
     const boundary = `----dlrelay${Math.random().toString(16).slice(2)}`;
     const fields = { chat_id: String(chatId), supports_streaming: 'true', video: videoValue };
     if (media && media.duration) {
@@ -1028,22 +1036,69 @@ async function uploadVideo(chatId, filePath, onProgress, thumbPath, media) {
       body += `--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${value}\r\n`;
     }
     body += `--${boundary}--\r\n`;
-    const response = await fetch(`http://127.0.0.1:${TG_PORT}/bot${config.token}/sendVideo`, {
+    const response = await fetch(url, {
       method: 'POST',
       headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
       body,
     });
     return response.json();
   };
-  const asUri = await send(`file://${filePath}`, thumbPath ? `file://${thumbPath}` : null);
-  if (asUri && asUri.ok) return asUri;
-  // Some builds want the bare path in the field rather than a file URI.
-  if (asUri && /protocol|file|path/i.test(String(asUri.description || ''))) {
-    const asPath = await send(filePath, thumbPath || null);
-    if (asPath && asPath.ok) return asPath;
-    return asPath;
-  }
-  return asUri;
+
+  const uriAttempt = await byField(`file://${filePath}`, thumbPath ? `file://${thumbPath}` : null);
+  if (uriAttempt && uriAttempt.ok) return { ...uriAttempt, mode: 'file-uri' };
+  const pathAttempt = await byField(filePath, thumbPath || null);
+  if (pathAttempt && pathAttempt.ok) return { ...pathAttempt, mode: 'path' };
+
+  const boundary = `----dlrelay${Math.random().toString(16).slice(2)}`;
+  const size = statSync(filePath).size;
+  const name = filePath.split('/').pop();
+  const meta = media && media.duration
+    ? `--${boundary}\r\nContent-Disposition: form-data; name="duration"\r\n\r\n${media.duration}\r\n` +
+      `--${boundary}\r\nContent-Disposition: form-data; name="width"\r\n\r\n${media.width}\r\n` +
+      `--${boundary}\r\nContent-Disposition: form-data; name="height"\r\n\r\n${media.height}\r\n`
+    : '';
+  const head = Buffer.from(
+    `--${boundary}\r\nContent-Disposition: form-data; name="chat_id"\r\n\r\n${chatId}\r\n` +
+    `--${boundary}\r\nContent-Disposition: form-data; name="supports_streaming"\r\n\r\ntrue\r\n` +
+    meta +
+    `--${boundary}\r\nContent-Disposition: form-data; name="video"; filename="${name}"\r\nContent-Type: video/mp4\r\n\r\n`,
+  );
+  const thumbHead = thumbPath
+    ? Buffer.from(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="thumbnail"; filename="thumb.jpg"\r\nContent-Type: image/jpeg\r\n\r\n`)
+    : Buffer.alloc(0);
+  const thumbBody = thumbPath ? readFileSync(thumbPath) : Buffer.alloc(0);
+  const tail = Buffer.from(`\r\n--${boundary}--\r\n`);
+  const total = head.length + size + thumbHead.length + thumbBody.length + tail.length;
+  let sent = 0;
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(head);
+      sent += head.length;
+      const reader = createReadStream(filePath);
+      reader.on('data', (chunk) => {
+        sent += chunk.length;
+        controller.enqueue(chunk);
+        if (onProgress) onProgress(sent, total);
+      });
+      reader.on('end', () => {
+        if (thumbPath) {
+          controller.enqueue(thumbHead);
+          controller.enqueue(thumbBody);
+          sent += thumbHead.length + thumbBody.length;
+        }
+        controller.enqueue(tail);
+        controller.close();
+      });
+      reader.on('error', (error) => controller.error(error));
+    },
+  });
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': `multipart/form-data; boundary=${boundary}` },
+    body: stream,
+    duplex: 'half',
+  });
+  return { ...(await response.json()), mode: 'stream' };
 }
 
 async function downloadFlow(chatId, url) {
