@@ -93,7 +93,8 @@ print((json.load(sys.stdin).get("result") or {}).get("username",""))')"
 LOCAL_WEBHOOK="failed"
 LOCAL_WEBHOOK_DETAIL=""
 sleep 2
-for HOOK_URL in "http://127.0.0.1:${CONTROL_PORT:-8080}/tg/update" "${FRONT_URL}/tg/update"; do
+RUNNER_URL="${NAMED_TUNNEL_URL:-https://dl-run.binlab.qzz.io}"
+for HOOK_URL in "http://127.0.0.1:${CONTROL_PORT:-8080}/tg/update" "${RUNNER_URL}/tg/update"; do
   for attempt in 1 2 3; do
     LOCAL_HOOK="$(curl -sS --max-time 20 -X POST "http://127.0.0.1:${PORT}/bot${TOKEN}/setWebhook" \
       -d "url=${HOOK_URL}" \
