@@ -1,0 +1,50 @@
+name: ytlink runner test
+
+# Proves whether a GitHub-hosted runner's IP can resolve YouTube links with
+# .github/scripts/ytlink.py (YouTube InnerTube player API, no yt-dlp).
+# Prints the runner's egress IP first, then each id's full output.
+# No credentials, tokens or proxies are used anywhere in this workflow.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ytlink:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Runner egress IP
+        run: |
+          echo "ipv4.icanhazip.com : $(curl -sS --max-time 15 https://ipv4.icanhazip.com)"
+          echo "ifconfig.me        : $(curl -sS --max-time 15 https://ifconfig.me/ip)"
+
+      - name: Python version
+        run: python3 -V
+
+      - name: Resolve each id with InnerTube (default path, option 1)
+        run: |
+          for id in dQw4w9WgXcQ jNQXAC9IVRw 9bZkp7q19f0 hTWKbfoikeg kXYiU_JCYtU; do
+            echo "========== $id =========="
+            set +e
+            printf '1\n' | python3 .github/scripts/ytlink.py "$id" > /tmp/out.txt 2>&1
+            code=$?
+            cat /tmp/out.txt
+            echo "[exit code $code]"
+            echo
+          done
+
+      - name: yt-dlp fallback path (informational, allowed to fail)
+        continue-on-error: true
+        run: |
+          python3 -m pip install --quiet --disable-pip-version-check yt-dlp
+          yt-dlp --version
+          for id in dQw4w9WgXcQ jNQXAC9IVRw 9bZkp7q19f0 hTWKbfoikeg kXYiU_JCYtU; do
+            echo "========== $id (--ytdlp) =========="
+            printf '1\n' | python3 .github/scripts/ytlink.py "$id" --ytdlp 2>&1 | head -40
+            echo
+          done
