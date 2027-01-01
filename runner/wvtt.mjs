@@ -124,8 +124,10 @@ export function wvttTrackFromMpd(mpdText, mpdUrl, representationId) {
   return null;
 }
 
-async function fetchBuffer(url) {
-  const response = await fetch(url, { redirect: 'follow' });
+async function fetchBuffer(url, timeoutMs = 15000) {
+  // A single slow or silent segment must not hold the whole run: every fetch
+  // carries its own timeout and a failed segment is simply skipped.
+  const response = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(timeoutMs) });
   if (!response.ok) throw new Error(`${response.status} from ${url}`);
   return Buffer.from(await response.arrayBuffer());
 }
@@ -134,7 +136,7 @@ async function fetchBuffer(url) {
 // where the timeline says it does; when a segment holds several vttc boxes its
 // duration is split evenly between them, and a line repeated at the start of
 // the next segment is dropped.
-export async function readWvttTrack(track, { concurrency = 12, onProgress = null } = {}) {
+export async function readWvttTrack(track, { concurrency = 12, onProgress = null, deadline = 0 } = {}) {
   const segments = [];
   for (let index = 0; index < track.entries.length; index += 1) {
     const entry = track.entries[index];
@@ -157,6 +159,7 @@ export async function readWvttTrack(track, { concurrency = 12, onProgress = null
   let done = 0;
   const worker = async () => {
     while (next < segments.length) {
+      if (deadline && Date.now() > deadline) return;
       const index = next;
       next += 1;
       try {
