@@ -463,6 +463,17 @@ function runFfmpeg(args) {
   });
 }
 
+function probeSubtitleStream(filePath) {
+  return new Promise((resolve) => {
+    const child = spawn('ffprobe', ['-v', 'error', '-select_streams', 's', '-show_entries', 'stream=codec_name', '-of', 'csv=p=0', filePath]);
+    let out = '';
+    const timer = setTimeout(() => { child.kill('SIGKILL'); resolve(''); }, 20000);
+    child.stdout.on('data', (chunk) => { out += chunk.toString(); });
+    child.on('close', () => { clearTimeout(timer); resolve(out.trim()); });
+    child.on('error', () => { clearTimeout(timer); resolve(''); });
+  });
+}
+
 async function muxDashSubtitle(s, filePath, onStage) {
   // Every step is recorded as it happens and every failure is caught: a stuck
   // or broken subtitle must never hold the video hostage.
@@ -508,16 +519,28 @@ async function muxDashSubtitleInner(s, filePath, onStage) {
   const language = LANGUAGE_3[(sub.lang || '').toLowerCase()] || sub.lang || 'und';
   lastSubtitle = { ...(lastSubtitle || {}), phase: 'muxing' };
   const muxStarted = Date.now();
-  const result = await runFfmpeg([
+  const muxArgs = (maps) => [
     '-y', '-i', filePath, '-i', vttPath,
-    '-map', '0:v', '-map', '0:a?', '-map', '1:0',
+    ...maps,
     '-c', 'copy', '-c:s', 'mov_text',
     '-metadata:s:s:0', `language=${language}`,
+    '-metadata:s:s:0', `title=${sub.label || language}`,
+    '-disposition:s:0', 'default',
+    '-movflags', '+faststart',
     muxedPath,
-  ]);
+  ];
+  let result = await runFfmpeg(muxArgs(['-map', '0:v', '-map', '0:a?', '-map', '1:0']));
+  // The mux is only believed once ffprobe sees a subtitle stream in the
+  // output file; otherwise retry mapping every stream of the source.
+  let verified = result.ok ? await probeSubtitleStream(muxedPath) : '';
+  if (!verified) {
+    result = await runFfmpeg(muxArgs(['-map', '0', '-map', '1:0']));
+    verified = result.ok ? await probeSubtitleStream(muxedPath) : '';
+  }
   const muxSeconds = Math.round((Date.now() - muxStarted) / 1000);
-  if (!result.ok) return { path: filePath, muxSeconds, cues: cues.length, skipped: `the mux did not finish: ${String(result.stderr || result.error || result.code || '').split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 300)}` };
-  return { path: muxedPath, muxSeconds, cues: cues.length, totalSeconds: Math.round((Date.now() - startedAt) / 1000) };
+  if (!result.ok || !verified) return { path: filePath, muxSeconds, cues: cues.length, vttPath, skipped: `the mux did not produce a subtitle stream: ${String(result.stderr || result.error || result.code || '').split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 300)}` };
+  lastSubtitle = { ...(lastSubtitle || {}), phase: 'muxed and verified', stream: verified };
+  return { path: muxedPath, muxSeconds, cues: cues.length, vttPath, stream: verified, totalSeconds: Math.round((Date.now() - startedAt) / 1000) };
 }
 
 async function runTheDownload(s) {
@@ -1216,6 +1239,9 @@ function buildCaption(s, fileSize, state, stageSeconds, startedAt, finishedAt, u
   const audio = state.audio || {};
   const parts = [`Video ${captionSize(video.done || fileSize)} (${stageSeconds.video || 0}s)`];
   if (audio.done) parts.push(`Audio ${captionSize(audio.done)} (${stageSeconds.audio || 0}s)`);
+  const subResult = s.subtitleResult;
+  if (subResult && subResult.stream) parts.push(`Subtitles ${subResult.cues} lines (${subResult.stream})`);
+  else if (subResult && subResult.skipped) parts.push('Subtitles failed');
   const lines = [
     `Downloaded: ${parts.join(' | ')}`,
     `Uploaded: ${captionSize(fileSize)} (${uploadSeconds}s)`,
