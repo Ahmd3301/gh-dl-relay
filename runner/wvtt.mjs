@@ -108,6 +108,7 @@ export function wvttTrackFromMpd(mpdText, mpdUrl, representationId) {
       const media = openTag.match(/media="([^"]+)"/)?.[1] || '';
       const initialization = openTag.match(/initialization="([^"]+)"/)?.[1] || '';
       if (!media) continue;
+      const baseUrl = (mpdText.match(/<BaseURL>([^<]*)<\/BaseURL>/i) || [])[1] || '';
       return {
         id,
         lang: (setAttrs.match(/lang="([^"]*)"/)?.[1]) || '',
@@ -117,17 +118,20 @@ export function wvttTrackFromMpd(mpdText, mpdUrl, representationId) {
         entries,
         mediaTemplate: media,
         initTemplate: initialization,
-        base: mpdUrl,
+        base: baseUrl ? new URL(baseUrl.trim(), mpdUrl).href : mpdUrl,
       };
     }
   }
   return null;
 }
 
-async function fetchBuffer(url, timeoutMs = 15000) {
+async function fetchBuffer(url, timeoutMs = 15000, headers = {}) {
   // A single slow or silent segment must not hold the whole run: every fetch
-  // carries its own timeout and a failed segment is simply skipped.
-  const response = await fetch(url, { redirect: 'follow', signal: AbortSignal.timeout(timeoutMs) });
+  // carries its own timeout and a failed segment is simply skipped. The
+  // session headers go along: subtitle fragments sit behind the same
+  // Referer/User-Agent check as the video, and without them every segment
+  // answers 403 and the track looks empty.
+  const response = await fetch(url, { redirect: 'follow', headers, signal: AbortSignal.timeout(timeoutMs) });
   if (!response.ok) throw new Error(`${response.status} from ${url}`);
   return Buffer.from(await response.arrayBuffer());
 }
@@ -136,7 +140,7 @@ async function fetchBuffer(url, timeoutMs = 15000) {
 // where the timeline says it does; when a segment holds several vttc boxes its
 // duration is split evenly between them, and a line repeated at the start of
 // the next segment is dropped.
-export async function readWvttTrack(track, { concurrency = 12, onProgress = null, deadline = 0 } = {}) {
+export async function readWvttTrack(track, { concurrency = 12, onProgress = null, deadline = 0, headers = {} } = {}) {
   const segments = [];
   for (let index = 0; index < track.entries.length; index += 1) {
     const entry = track.entries[index];
@@ -163,7 +167,7 @@ export async function readWvttTrack(track, { concurrency = 12, onProgress = null
       const index = next;
       next += 1;
       try {
-        fragments[index] = await fetchBuffer(segments[index].url);
+        fragments[index] = await fetchBuffer(segments[index].url, 15000, headers);
       } catch {
         fragments[index] = null;
       }
