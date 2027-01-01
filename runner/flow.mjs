@@ -8,6 +8,7 @@
 // Download or Delete. The headers and key feed N_m3u8DL-RE directly.
 import { spawn } from 'node:child_process';
 import { mkdirSync, readdirSync, statSync } from 'node:fs';
+import { ensureMp4decrypt } from './mp4decrypt.mjs';
 
 const TICK = '✅';
 const CROSS = '❌';
@@ -586,7 +587,12 @@ export function buildArgs(s) {
   const args = [s.url, '--save-name', name, '-H', 'DNT: 1', '-H', 'Sec-GPC: 1', '-H', 'accept: /, application/vnd.t1c.int-1164'];
   if (s.userAgent) args.push('-H', `User-Agent: ${s.userAgent}`);
   if (s.referer) args.push('-H', `Referer: ${s.referer}`);
-  if (s.key) args.push('--key', s.key);
+  if (s.key) {
+    args.push('--key', s.key);
+    // Decryption needs the vendored mp4decrypt decoded and on PATH before
+    // the tool starts; without this it exits with "mp4decrypt not found".
+    try { args.push('--decryption-binary-path', ensureMp4decrypt()); } catch { /* PATH copy may still serve */ }
+  }
   const audio = s.audio[s.selectedAudio];
   // This build of N_m3u8DL-RE has no --audio-language; audio is chosen with
   // -sa, the same way video and subtitles are. Passing the other spelling
