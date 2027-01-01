@@ -587,19 +587,21 @@ export function buildArgs(s) {
   if (audio && audio.lang) args.push('-sa', `lang=${audio.lang}`);
   const sub = s.selectedSubs === null ? null : s.subs[s.selectedSubs];
   args.push('--sub-format', 'SRT');
-  const skipSub = !sub;
+  // For DASH the subtitle is muxed here after the download, so the tool is
+  // told to skip its own subtitle handling.
+  const skipSub = !sub || sub.format === 'dash';
   args.push('-M', `format=mp4:skip_sub=${skipSub}`);
   // Segments are fetched in parallel: the tool's default is one at a time,
   // which leaves the runner's bandwidth unused.
   args.push('--thread-count', String(threadCount));
   const quality = s.qualities[s.selectedQuality];
   if (quality && quality.height) args.push('-sv', `res=${quality.height}`);
-  // DASH tracks are chosen by their own representation id, so the exact
-  // template (initialization, media, startNumber, SegmentTimeline) is pulled;
-  // HLS renditions are chosen by language.
-  if (sub && sub.format === 'dash' && sub.id) args.push('-ss', `id=${sub.id}`);
-  else if (sub && sub.lang) args.push('-ss', `lang=${sub.lang}`);
-  else if (sub && sub.id) args.push('-ss', `id=${sub.id}`);
+  // A DASH subtitle is not fetched by the downloader: its fragments are read
+  // and muxed here, so the download keeps skip_sub=true and no -ss is passed.
+  if (sub && sub.format !== 'dash') {
+    if (sub.lang) args.push('-ss', `lang=${sub.lang}`);
+    else if (sub.id) args.push('-ss', `id=${sub.id}`);
+  }
   return { args, name };
 }
 
