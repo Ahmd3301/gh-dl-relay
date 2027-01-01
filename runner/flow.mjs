@@ -413,17 +413,49 @@ function parseMpd(text) {
         if (height) qualities.push({ label: `${height}p`, id: a.id || '', height, bandwidth });
       }
     } else if (kind === 'audio' || /mimeType="audio/.test(body)) {
+      // A Label names the track in words ("English", "Irish"); the language
+      // code alone is not much use to a person picking one.
+      const audioLabel = ((body.match(/<Label[^>]*>([^<]*)<\/Label>/i) || [])[1] || '').trim();
       for (const rep of body.matchAll(/<Representation\b([^>]*)\/?>/g)) {
         const a = attributes(rep[1]);
-        audio.push({ label: lang ? `${lang}` : 'audio', id: a.id || '', lang });
+        const label = audioLabel ? (lang ? `${audioLabel} (${lang})` : audioLabel) : (lang || 'audio');
+        audio.push({ label, id: a.id || '', lang });
       }
-      if (!audio.length) audio.push({ label: lang || 'audio', id: '', lang });
+      if (!audio.length) audio.push({ label: audioLabel || lang || 'audio', id: '', lang });
     } else if (kind === 'text'
       || /mimeType="(text\/|application\/ttml)/i.test(body)
-      || /codecs="(stpp|wvtt)"/i.test(body)
+      || /codecs="(stpp|wvtt)/i.test(body)
       || /<Role[^>]*value="(subtitle|caption|forced-subtitle)"/i.test(body)) {
-      const name = setAttrs.label || lang || 'captions';
-      subs.push({ label: name, id: '', lang, uri: '' });
+      // DASH names the language on the set or on a Label element, and every
+      // representation is its own track with its own id and template.
+      const labelLang = (body.match(/<Label[^>]*lang="([^"]*)"/i) || [])[1] || '';
+      const labelText = ((body.match(/<Label[^>]*>([^<]*)<\/Label>/i) || [])[1] || '').trim();
+      const trackLang = lang || labelLang || '';
+      const baseName = (setAttrs.label || labelText || trackLang || 'captions').trim();
+      const formatOf = (codecs, mime) => {
+        const text = `${codecs || ''} ${mime || ''}`.toLowerCase();
+        if (/wvtt/.test(text)) return 'wvtt';
+        if (/stpp|ttml/.test(text)) return 'ttml';
+        if (/text\/vtt/.test(text)) return 'vtt';
+        return '';
+      };
+      const reps = [...body.matchAll(/<Representation\b([^>]*)\/?>/g)];
+      if (!reps.length) {
+        const format = formatOf(setAttrs.codecs, setAttrs.mimeType);
+        subs.push({ label: format ? `${baseName} (${format})` : baseName, id: setAttrs.id || '', lang: trackLang, name: baseName, uri: '', format: 'dash' });
+      }
+      for (const rep of reps) {
+        const a = attributes(rep[1]);
+        const format = formatOf(a.codecs || setAttrs.codecs, a.mimeType || setAttrs.mimeType);
+        subs.push({
+          label: format ? `${baseName} (${format})` : baseName,
+          id: a.id || setAttrs.id || '',
+          lang: trackLang,
+          name: baseName,
+          uri: '',
+          format: 'dash',
+        });
+      }
     }
   }
   const unique = (list, keyFn) => {
@@ -475,6 +507,7 @@ function parseHls(text) {
         lang: a.LANGUAGE || '',
         uri: a.URI || '',
         name: a.NAME || '',
+        format: 'hls',
       });
     }
     // Closed captions live inside the video stream, not in a separate track.
@@ -561,7 +594,12 @@ export function buildArgs(s) {
   args.push('--thread-count', String(threadCount));
   const quality = s.qualities[s.selectedQuality];
   if (quality && quality.height) args.push('-sv', `res=${quality.height}`);
-  if (sub && sub.lang) args.push('-ss', `lang=${sub.lang}`);
+  // DASH tracks are chosen by their own representation id, so the exact
+  // template (initialization, media, startNumber, SegmentTimeline) is pulled;
+  // HLS renditions are chosen by language.
+  if (sub && sub.format === 'dash' && sub.id) args.push('-ss', `id=${sub.id}`);
+  else if (sub && sub.lang) args.push('-ss', `lang=${sub.lang}`);
+  else if (sub && sub.id) args.push('-ss', `id=${sub.id}`);
   return { args, name };
 }
 
