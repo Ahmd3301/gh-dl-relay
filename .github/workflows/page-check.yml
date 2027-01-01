@@ -68,7 +68,6 @@ jobs:
           fi
 
       - name: Test the Webshare proxy
-        if: ${{ secrets.WEBSHARE_PROXY != '' }}
         env:
           WEBSHARE_PROXY: ${{ secrets.WEBSHARE_PROXY }}
         run: |
