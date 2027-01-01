@@ -8,7 +8,6 @@
 // Download or Delete. The headers and key feed N_m3u8DL-RE directly.
 import { spawn } from 'node:child_process';
 import { mkdirSync, readdirSync, statSync } from 'node:fs';
-import { ensureMp4decrypt } from './mp4decrypt.mjs';
 
 const TICK = '✅';
 const CROSS = '❌';
@@ -397,7 +396,10 @@ function parseMpd(text) {
     // Some manifests leave contentType off; read the kind from the bodies.
     if (!kind) {
       if (/mimeType="audio|codecs="(mp4a|opus|ac-3|ec-3|vorbis)/i.test(body)) kind = 'audio';
-      else if (/mimeType="(text|application\/ttml|application\/mp4)"[^>]*codecs="(stpp|wvtt)/i.test(body) || /mimeType="text/i.test(body)) kind = 'text';
+      else if (/mimeType="(text\/|application\/ttml|application\/mp4)[^"]*"[^>]*codecs="(stpp|wvtt)/i.test(body)
+        || /mimeType="text\//i.test(body)
+        || /<Role[^>]*value="(subtitle|caption|forced-subtitle)"/i.test(body)
+        || /<ContentComponent[^>]*contentType="text"/i.test(body)) kind = 'text';
       else if (/height=|<Representation[^>]*width=/.test(body)) kind = 'video';
     }
     if (kind === 'video' || (!kind && /<Representation[^>]*height=/.test(body))) {
@@ -413,8 +415,12 @@ function parseMpd(text) {
         audio.push({ label: lang ? `${lang}` : 'audio', id: a.id || '', lang });
       }
       if (!audio.length) audio.push({ label: lang || 'audio', id: '', lang });
-    } else if (kind === 'text' || /mimeType="(text|application\/ttml)/.test(body)) {
-      subs.push({ label: lang || 'captions', id: '', lang });
+    } else if (kind === 'text'
+      || /mimeType="(text\/|application\/ttml)/i.test(body)
+      || /codecs="(stpp|wvtt)"/i.test(body)
+      || /<Role[^>]*value="(subtitle|caption|forced-subtitle)"/i.test(body)) {
+      const name = setAttrs.label || lang || 'captions';
+      subs.push({ label: name, id: '', lang, uri: '' });
     }
   }
   const unique = (list, keyFn) => {
@@ -445,15 +451,42 @@ function parseHls(text) {
     if (!height) continue;
     qualities.push({ label: `${height}p`, id: match[2].trim(), height, bandwidth: Number(a.BANDWIDTH || 0) });
   }
+  const subtitleGroups = new Set();
+  let embeddedCaptions = '';
   for (const match of text.matchAll(/#EXT-X-MEDIA:([^\n]+)/g)) {
     const a = attributes(match[1]);
-    if ((a.TYPE || '').toUpperCase() === 'AUDIO') {
+    const type = (a.TYPE || '').toUpperCase();
+    if (type === 'AUDIO') {
       const name = a.NAME || a.LANGUAGE || 'audio';
       const group = a['GROUP-ID'] || '';
       audio.push({ label: group ? `${name} (${group})` : name, id: group, lang: a.LANGUAGE || '' });
     }
-    if ((a.TYPE || '').toUpperCase() === 'SUBTITLES') subs.push({ label: a.LANGUAGE || a.NAME || 'captions', id: a['GROUP-ID'] || '', lang: a.LANGUAGE || '' });
+    // Subtitles are declared as their own rendition: the URI is the playlist
+    // that holds them, and the language or the name is what the person sees.
+    if (type === 'SUBTITLES') {
+      const group = a['GROUP-ID'] || '';
+      if (group) subtitleGroups.add(group);
+      subs.push({
+        label: a.LANGUAGE || a.NAME || 'captions',
+        id: group,
+        lang: a.LANGUAGE || '',
+        uri: a.URI || '',
+        name: a.NAME || '',
+      });
+    }
+    // Closed captions live inside the video stream, not in a separate track.
+    if (type === 'CLOSED-CAPTIONS' && !embeddedCaptions) {
+      embeddedCaptions = a.INSTREAM-ID || a.NAME || 'CC';
+    }
   }
+  // A variant can reference a subtitle group without the group being declared
+  // here; that is still a subtitle signal and is worth naming.
+  const referencedGroups = new Set();
+  for (const match of text.matchAll(/#EXT-X-STREAM-INF:([^\n]+)/g)) {
+    const a = attributes(match[1]);
+    if (a.SUBTITLES) for (const group of a.SUBTITLES.split(',')) referencedGroups.add(group.trim());
+  }
+  const undeclaredGroups = [...referencedGroups].filter((group) => group && !subtitleGroups.has(group));
   const unique = (list, keyFn) => {
     const seen = new Set();
     return list.filter((item) => {
@@ -467,6 +500,13 @@ function parseHls(text) {
     qualities: unique(qualities, (q) => q.label).sort((a, b) => b.height - a.height),
     audio: unique(audio, (a) => a.label),
     subs: unique(subs, (s) => s.label),
+    subsNote: subs.length
+      ? ''
+      : embeddedCaptions
+        ? `The video stream carries closed captions (${embeddedCaptions}); they are not a separate track.`
+        : undeclaredGroups.length
+          ? `The variants point at a subtitle group (${undeclaredGroups.join(', ')}) that this manifest does not declare.`
+          : '',
   };
 }
 
@@ -480,6 +520,7 @@ export async function probe(s) {
   // offer the default one, which is what the downloader uses anyway.
   s.audio = parsed.audio.length ? parsed.audio : [{ label: 'default (not listed)', id: '', lang: '' }];
   s.subs = parsed.subs;
+  s.subsNote = parsed.subsNote || '';
   return parsed;
 }
 
@@ -502,7 +543,7 @@ export function buildArgs(s) {
   const args = [s.url, '--save-name', name, '-H', 'DNT: 1', '-H', 'Sec-GPC: 1', '-H', 'accept: /, application/vnd.t1c.int-1164'];
   if (s.userAgent) args.push('-H', `User-Agent: ${s.userAgent}`);
   if (s.referer) args.push('-H', `Referer: ${s.referer}`);
-  if (s.key) args.push('--key', s.key, '--decryption-binary-path', ensureMp4decrypt());
+  if (s.key) args.push('--key', s.key);
   const audio = s.audio[s.selectedAudio];
   // This build of N_m3u8DL-RE has no --audio-language; audio is chosen with
   // -sa, the same way video and subtitles are. Passing the other spelling
