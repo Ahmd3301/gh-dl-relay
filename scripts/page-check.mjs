@@ -115,10 +115,19 @@ if (error) {
     evidence = 'nothing on the page said either way';
   }
 
+  // A challenge page is not the page: say so rather than calling it unclear.
+  const challenge = [
+    [/<title[^>]*>\s*just a moment\.\.\./i, 'title "Just a moment..."'],
+    [/challenge-platform|cf-chl|__cf_chl|cf_chl_opt/i, 'a Cloudflare challenge script'],
+    [/attention required! \| cloudflare/i, 'the Cloudflare block page'],
+    [/checking your browser/i, 'the "checking your browser" page'],
+  ].find(([pattern]) => pattern.test(body));
+
   lines.push(`HTTP status: ${response.status} ${response.statusText || ''}`.trim());
   lines.push(`Final URL: ${finalUrl}`);
   lines.push(`Title: ${titleOf(body)}`);
   lines.push(`Verdict: ${verdict}`);
+  lines.push(`Cloudflare challenge: ${challenge ? `yes, ${challenge[1]}` : 'no sign of one'}`);
   lines.push(`Evidence: ${evidence}`);
   lines.push(`Page size: ${body.length} characters, ${seconds}s, content-type ${response.headers.get('content-type') || 'unknown'}`);
   if (response.redirected) lines.push(`Redirects: yes, ${response.url !== url ? 'landed elsewhere' : 'returned to the same address'}`);
