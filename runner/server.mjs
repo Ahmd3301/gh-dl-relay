@@ -457,6 +457,18 @@ function runFfmpeg(args) {
 }
 
 async function muxDashSubtitle(s, filePath, onStage) {
+  // Every step is recorded as it happens and every failure is caught: a stuck
+  // or broken subtitle must never hold the video hostage.
+  lastSubtitle = { phase: 'start', at: new Date().toISOString() };
+  try {
+    return await muxDashSubtitleInner(s, filePath, onStage);
+  } catch (error) {
+    lastSubtitle = { ...(lastSubtitle || {}), phase: 'failed', error: String((error && error.message) || error).slice(0, 300) };
+    return { path: filePath, muxSeconds: 0, cues: 0, skipped: `the subtitle step failed: ${String((error && error.message) || error).slice(0, 200)}` };
+  }
+}
+
+async function muxDashSubtitleInner(s, filePath, onStage) {
   const sub = s.selectedSubs === null || s.selectedSubs === undefined ? null : s.subs[s.selectedSubs];
   if (!sub || sub.format !== 'dash' || !sub.id) return { path: filePath, muxSeconds: 0, cues: 0, skipped: 'no DASH subtitle chosen' };
   const startedAt = Date.now();
@@ -468,18 +480,22 @@ async function muxDashSubtitle(s, filePath, onStage) {
   } catch (error) {
     return { path: filePath, muxSeconds: 0, cues: 0, skipped: `the manifest could not be read again: ${String(error.message || error)}` };
   }
+  lastSubtitle = { ...(lastSubtitle || {}), phase: 'manifest read' };
   const track = wvttTrackFromMpd(mpdText, s.url, sub.id);
   if (!track || !track.entries.length) {
     return { path: filePath, muxSeconds: 0, cues: 0, skipped: 'the subtitle representation has no segment timeline' };
   }
+  lastSubtitle = { ...(lastSubtitle || {}), phase: 'reading fragments', segments: track.entries.length, template: track.mediaTemplate };
   // The extraction has a hard budget: a slow host must not hold the delivery.
-  const cues = await readWvttTrack(track, { onProgress: onStage, deadline: startedAt + 120000 });
+  const cues = await readWvttTrack(track, { onProgress: onStage, deadline: startedAt + 45000 });
+  lastSubtitle = { ...(lastSubtitle || {}), phase: 'fragments read', cues: cues.length };
   if (!cues.length) return { path: filePath, muxSeconds: 0, cues: 0, skipped: 'the subtitle fragments held no text' };
 
   const vttPath = `${filePath}.vtt`;
   const muxedPath = `${filePath}.sub.mp4`;
   writeFileSync(vttPath, cuesToVtt(cues), 'utf8');
   const language = LANGUAGE_3[(sub.lang || '').toLowerCase()] || sub.lang || 'und';
+  lastSubtitle = { ...(lastSubtitle || {}), phase: 'muxing' };
   const muxStarted = Date.now();
   const result = await runFfmpeg([
     '-y', '-i', filePath, '-i', vttPath,
