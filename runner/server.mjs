@@ -14,6 +14,7 @@ import { writeFileSync, readFileSync } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
 import { startSession, hasSession, session, screenFor, probe, runDownload, progressText as flowProgress, progressBlocks, BACK, parseLine, setThreadCount, getThreadCount, keyFault, markDone, advance, allSessions } from './flow.mjs';
 import { statSync, createReadStream, mkdirSync, readdirSync, existsSync } from 'node:fs';
+import { wvttTrackFromMpd, readWvttTrack, cuesToVtt } from './wvtt.mjs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
