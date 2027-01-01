@@ -228,6 +228,7 @@ let lastUpload = null;
 let lastProgress = null;
 let lastThumbAt = null;
 let lastScreen = null;
+let lastSubtitle = null;
 // auto: path first, streaming as the fallback. path/stream: forced, for tests.
 let uploadMode = 'stream';
 
@@ -433,6 +434,64 @@ function detailLines(tail) {
     .slice(0, 800) || 'no detail';
 }
 
+// A DASH subtitle track packaged as wvtt inside MP4 is read box by box here and
+// muxed with the video and audio copied straight through.
+const LANGUAGE_3 = { en: 'eng', ar: 'ara', ru: 'rus', fr: 'fra', de: 'deu', es: 'spa', tr: 'tur', it: 'ita', pt: 'por', hi: 'hin', fa: 'fas', ur: 'urd' };
+
+function runFfmpeg(args) {
+  return new Promise((resolve) => {
+    const child = spawn('ffmpeg', args, { stdio: 'ignore' });
+    const timer = setTimeout(() => {
+      child.kill('SIGKILL');
+      resolve({ ok: false, error: 'ffmpeg timed out' });
+    }, 300000);
+    child.on('close', (code) => {
+      clearTimeout(timer);
+      resolve({ ok: code === 0, code });
+    });
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      resolve({ ok: false, error: String(error.message || error) });
+    });
+  });
+}
+
+async function muxDashSubtitle(s, filePath, onStage) {
+  const sub = s.selectedSubs === null || s.selectedSubs === undefined ? null : s.subs[s.selectedSubs];
+  if (!sub || sub.format !== 'dash' || !sub.id) return { path: filePath, muxSeconds: 0, cues: 0, skipped: 'no DASH subtitle chosen' };
+  const startedAt = Date.now();
+  let mpdText = '';
+  try {
+    const response = await fetch(s.url, { headers: { 'user-agent': s.userAgent || 'Mozilla/5.0' } });
+    if (!response.ok) throw new Error(`manifest answered ${response.status}`);
+    mpdText = await response.text();
+  } catch (error) {
+    return { path: filePath, muxSeconds: 0, cues: 0, skipped: `the manifest could not be read again: ${String(error.message || error)}` };
+  }
+  const track = wvttTrackFromMpd(mpdText, s.url, sub.id);
+  if (!track || !track.entries.length) {
+    return { path: filePath, muxSeconds: 0, cues: 0, skipped: 'the subtitle representation has no segment timeline' };
+  }
+  const cues = await readWvttTrack(track, { onProgress: onStage });
+  if (!cues.length) return { path: filePath, muxSeconds: 0, cues: 0, skipped: 'the subtitle fragments held no text' };
+
+  const vttPath = `${filePath}.vtt`;
+  const muxedPath = `${filePath}.sub.mp4`;
+  writeFileSync(vttPath, cuesToVtt(cues), 'utf8');
+  const language = LANGUAGE_3[(sub.lang || '').toLowerCase()] || sub.lang || 'und';
+  const muxStarted = Date.now();
+  const result = await runFfmpeg([
+    '-y', '-i', filePath, '-i', vttPath,
+    '-map', '0:v', '-map', '0:a?', '-map', '1:0',
+    '-c', 'copy', '-c:s', 'mov_text',
+    '-metadata:s:s:0', `language=${language}`,
+    muxedPath,
+  ]);
+  const muxSeconds = Math.round((Date.now() - muxStarted) / 1000);
+  if (!result.ok) return { path: filePath, muxSeconds, cues: cues.length, skipped: 'the mux did not finish' };
+  return { path: muxedPath, muxSeconds, cues: cues.length, totalSeconds: Math.round((Date.now() - startedAt) / 1000) };
+}
+
 async function runTheDownload(s) {
   const workdir = `/tmp/dl-${Date.now()}`;
   // One message carries all three stages: the video download, the audio
@@ -485,6 +544,31 @@ async function runTheDownload(s) {
   lastScreen = result.screen || null;
   s.lastDetail = detailLines(result.tail);
   lastDetails.set(String(s.chatId), s.lastDetail);
+
+  // A DASH subtitle is read and muxed here, after the download and before the
+  // upload, so the file that goes out already carries the track.
+  if (result.file) {
+    const subtitle = await muxDashSubtitle(s, result.file.path, (done, total) => {
+      if (done === 1 || done === total || done % 50 === 0) {
+        state.subs = { pct: Math.round((done / total) * 100), done: null, total: null, speed: null };
+        paint();
+      }
+    });
+    lastSubtitle = subtitle;
+    if (subtitle.path !== result.file.path) {
+      result.file.path = subtitle.path;
+      try {
+        result.file.size = statSync(subtitle.path).size;
+      } catch {
+        // keep the size we had if the new file cannot be measured
+      }
+    }
+    if (subtitle.skipped && subtitle.cues === 0 && s.selectedSubs !== null && s.selectedSubs !== undefined) {
+      s.lastDetail = `${s.lastDetail}\nsubtitle: ${subtitle.skipped}`.slice(-1600);
+      lastDetails.set(String(s.chatId), s.lastDetail);
+    }
+  }
+
   if (!result.file) {
     await tg('editMessageText', {
       chat_id: s.chatId, message_id: s.messageId,
@@ -1347,7 +1431,7 @@ const server = createServer((req, res) => {
           messageId: s.messageId || null,
         };
       }
-      return send(res, 200, { ok: true, sessions, lastUpload, progress: lastProgress, thumbAt: lastThumbAt, screen: lastScreen });
+      return send(res, 200, { ok: true, sessions, lastUpload, progress: lastProgress, thumbAt: lastThumbAt, screen: lastScreen, subtitle: lastSubtitle });
     }
 
     if (url.pathname === '/tg/pending') {
