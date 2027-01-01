@@ -674,7 +674,7 @@ async function handleCallback(query) {
   // One owner, and only the stored one. With no owner stored this closes
   // rather than opens: nothing is answered until the id is set.
   if (!config.owner_chat_id || String(chatId) !== String(config.owner_chat_id)) {
-    noteStranger(chatId, message.text || '');
+    noteStranger(chatId, `button ${query.data || ''}`);
     return;
   }
   const data = query.data || '';
@@ -761,7 +761,7 @@ async function handleMessage(message) {
   if (!text) return;
   const config = await botConfig();
   if (!config.owner_chat_id || String(chatId) !== String(config.owner_chat_id)) {
-    noteStranger(chatId, `button ${query.data || ''}`);
+    noteStranger(chatId, message.text || '');
     return;
   }
 
