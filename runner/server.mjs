@@ -445,14 +445,16 @@ const LANGUAGE_3 = { en: 'eng', ar: 'ara', ru: 'rus', fr: 'fra', de: 'deu', es: 
 
 function runFfmpeg(args) {
   return new Promise((resolve) => {
-    const child = spawn('ffmpeg', args, { stdio: 'ignore' });
+    const child = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-2000); });
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       resolve({ ok: false, error: 'ffmpeg timed out' });
     }, 300000);
     child.on('close', (code) => {
       clearTimeout(timer);
-      resolve({ ok: code === 0, code });
+      resolve({ ok: code === 0, code, stderr });
     });
     child.on('error', (error) => {
       clearTimeout(timer);
@@ -479,7 +481,9 @@ async function muxDashSubtitleInner(s, filePath, onStage) {
   const startedAt = Date.now();
   let mpdText = '';
   try {
-    const response = await fetch(s.url, { headers: { 'user-agent': s.userAgent || 'Mozilla/5.0' }, signal: AbortSignal.timeout(20000) });
+    const headers = { 'user-agent': s.userAgent || 'Mozilla/5.0' };
+    if (s.referer) headers.referer = s.referer;
+    const response = await fetch(s.url, { headers, redirect: 'follow', signal: AbortSignal.timeout(20000) });
     if (!response.ok) throw new Error(`manifest answered ${response.status}`);
     mpdText = await response.text();
   } catch (error) {
@@ -492,7 +496,9 @@ async function muxDashSubtitleInner(s, filePath, onStage) {
   }
   lastSubtitle = { ...(lastSubtitle || {}), phase: 'reading fragments', segments: track.entries.length, template: track.mediaTemplate };
   // The extraction has a hard budget: a slow host must not hold the delivery.
-  const cues = await readWvttTrack(track, { onProgress: onStage, deadline: startedAt + 45000 });
+  const subHeaders = { 'user-agent': s.userAgent || 'Mozilla/5.0' };
+  if (s.referer) subHeaders.referer = s.referer;
+  const cues = await readWvttTrack(track, { onProgress: onStage, deadline: startedAt + 120000, headers: subHeaders });
   lastSubtitle = { ...(lastSubtitle || {}), phase: 'fragments read', cues: cues.length };
   if (!cues.length) return { path: filePath, muxSeconds: 0, cues: 0, skipped: 'the subtitle fragments held no text' };
 
@@ -510,7 +516,7 @@ async function muxDashSubtitleInner(s, filePath, onStage) {
     muxedPath,
   ]);
   const muxSeconds = Math.round((Date.now() - muxStarted) / 1000);
-  if (!result.ok) return { path: filePath, muxSeconds, cues: cues.length, skipped: 'the mux did not finish' };
+  if (!result.ok) return { path: filePath, muxSeconds, cues: cues.length, skipped: `the mux did not finish: ${String(result.stderr || result.error || result.code || '').split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 300)}` };
   return { path: muxedPath, muxSeconds, cues: cues.length, totalSeconds: Math.round((Date.now() - startedAt) / 1000) };
 }
 
@@ -585,7 +591,8 @@ async function runTheDownload(s) {
         // keep the size we had if the new file cannot be measured
       }
     }
-    if (subtitle.skipped && subtitle.cues === 0 && s.selectedSubs !== null && s.selectedSubs !== undefined) {
+    s.subtitleResult = subtitle;
+    if (subtitle.skipped && s.selectedSubs !== null && s.selectedSubs !== undefined) {
       s.lastDetail = `${s.lastDetail}\nsubtitle: ${subtitle.skipped}`.slice(-1600);
       lastDetails.set(String(s.chatId), s.lastDetail);
     }
