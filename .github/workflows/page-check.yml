@@ -1,7 +1,8 @@
 name: Page check
 
-# A separate job from the relay: it opens one page with a session cookie and
-# reports what came back. It downloads nothing and touches nothing else.
+# A separate job from the relay: it opens one page and reports what came back,
+# either as a plain request or in a real browser. It downloads nothing else and
+# touches nothing but its own run.
 
 on:
   workflow_dispatch:
@@ -10,6 +11,14 @@ on:
         description: 'Page to open (https://...)'
         required: true
         type: string
+      mode:
+        description: 'How to open it'
+        required: true
+        default: http
+        type: choice
+        options:
+          - http
+          - browser
 
 permissions:
   contents: read
@@ -17,7 +26,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,10 +36,44 @@ jobs:
         with:
           node-version: 22
 
+      # Chromium and the playwright package are kept between runs, the same way
+      # the relay keeps ffmpeg: a fresh download of both costs minutes.
+      - uses: actions/cache@v4
+        if: inputs.mode == 'browser'
+        with:
+          path: |
+            ${{ github.workspace }}/node_modules
+            ${{ github.workspace }}/.browsers
+          key: ${{ runner.os }}-playwright-${{ vars.PLAYWRIGHT_VERSION || '1.49.1' }}
+
+      - name: Install Playwright and Chromium
+        if: inputs.mode == 'browser'
+        shell: bash
+        env:
+          PLAYWRIGHT_VERSION: ${{ vars.PLAYWRIGHT_VERSION || '1.49.1' }}
+        run: |
+          set -euo pipefail
+          export PLAYWRIGHT_BROWSERS_PATH="$GITHUB_WORKSPACE/.browsers"
+          if [ ! -d node_modules/playwright ]; then
+            echo "installing playwright $PLAYWRIGHT_VERSION"
+            npm install --no-audit --no-fund "playwright@${PLAYWRIGHT_VERSION}"
+          else
+            echo "playwright already cached"
+          fi
+          if [ ! -d "$PLAYWRIGHT_BROWSERS_PATH" ]; then
+            echo "installing chromium"
+            npx playwright install --with-deps chromium
+          else
+            echo "chromium already cached"
+          fi
+
       - name: Open the page and report
         env:
           TARGET_URL: ${{ inputs.url }}
           SESSION_COOKIES: ${{ secrets.SESSION_COOKIES }}
+          MODE: ${{ inputs.mode }}
+          PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.browsers
+          SHOT_PATH: ${{ github.workspace }}/page-check.png
         run: |
           set -euo pipefail
           # The cookie is a secret: it is masked in the log and never printed.
@@ -41,4 +84,16 @@ jobs:
               [ -n "$part" ] && echo "::add-mask::${part}"
             done
           fi
-          node scripts/page-check.mjs
+          if [ "$MODE" = "browser" ]; then
+            node scripts/page-browser.mjs
+          else
+            node scripts/page-check.mjs
+          fi
+
+      - name: Keep the screenshot
+        if: inputs.mode == 'browser' && always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: page-check-screenshot
+          path: ${{ github.workspace }}/page-check.png
+          if-no-files-found: ignore
