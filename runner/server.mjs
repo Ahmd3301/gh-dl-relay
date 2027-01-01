@@ -15,7 +15,6 @@ import { execFile, spawn } from 'node:child_process';
 import { startSession, hasSession, session, screenFor, probe, runDownload, progressText as flowProgress, progressBlocks, BACK, parseLine, setThreadCount, getThreadCount, keyFault, markDone, advance, allSessions } from './flow.mjs';
 import { statSync, createReadStream, mkdirSync, readdirSync, existsSync } from 'node:fs';
 import { wvttTrackFromMpd, readWvttTrack, cuesToVtt } from './wvtt.mjs';
-import { ensureMp4decrypt } from './mp4decrypt.mjs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -34,9 +33,6 @@ const CF_ACCOUNT_ID = process.env.CF_ACCOUNT_ID || '';
 const CF_FREE_DAILY_REQUESTS = 100000;
 const GH_REPO = process.env.GH_REPO_FULL || 'Ahmd3301/gh-dl-relay';
 const WORKDIR = join(dirname(fileURLToPath(import.meta.url)), '..');
-// Decode the vendored mp4decrypt at startup so it is on PATH before any
-// download; a failure here is logged, not fatal.
-try { ensureMp4decrypt(); } catch (error) { console.error(`mp4decrypt setup failed: ${error.message}`); }
 
 function keyMatches(expected, actual) {
   if (!expected || !actual) return false;
@@ -233,6 +229,9 @@ let lastUpload = null;
 let lastProgress = null;
 let lastThumbAt = null;
 let lastScreen = null;
+// Every update from a chat id that is not the owner, recorded so the guard can
+// be shown working rather than assumed.
+const strangers = { count: 0, last: [] };
 let lastSubtitle = null;
 // auto: path first, streaming as the fallback. path/stream: forced, for tests.
 let uploadMode = 'stream';
@@ -445,32 +444,19 @@ const LANGUAGE_3 = { en: 'eng', ar: 'ara', ru: 'rus', fr: 'fra', de: 'deu', es: 
 
 function runFfmpeg(args) {
   return new Promise((resolve) => {
-    const child = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
-    let stderr = '';
-    child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-2000); });
+    const child = spawn('ffmpeg', args, { stdio: 'ignore' });
     const timer = setTimeout(() => {
       child.kill('SIGKILL');
       resolve({ ok: false, error: 'ffmpeg timed out' });
     }, 300000);
     child.on('close', (code) => {
       clearTimeout(timer);
-      resolve({ ok: code === 0, code, stderr });
+      resolve({ ok: code === 0, code });
     });
     child.on('error', (error) => {
       clearTimeout(timer);
       resolve({ ok: false, error: String(error.message || error) });
     });
-  });
-}
-
-function probeSubtitleStream(filePath) {
-  return new Promise((resolve) => {
-    const child = spawn('ffprobe', ['-v', 'error', '-select_streams', 's', '-show_entries', 'stream=codec_name', '-of', 'csv=p=0', filePath]);
-    let out = '';
-    const timer = setTimeout(() => { child.kill('SIGKILL'); resolve(''); }, 20000);
-    child.stdout.on('data', (chunk) => { out += chunk.toString(); });
-    child.on('close', () => { clearTimeout(timer); resolve(out.trim()); });
-    child.on('error', () => { clearTimeout(timer); resolve(''); });
   });
 }
 
@@ -492,9 +478,7 @@ async function muxDashSubtitleInner(s, filePath, onStage) {
   const startedAt = Date.now();
   let mpdText = '';
   try {
-    const headers = { 'user-agent': s.userAgent || 'Mozilla/5.0' };
-    if (s.referer) headers.referer = s.referer;
-    const response = await fetch(s.url, { headers, redirect: 'follow', signal: AbortSignal.timeout(20000) });
+    const response = await fetch(s.url, { headers: { 'user-agent': s.userAgent || 'Mozilla/5.0' }, signal: AbortSignal.timeout(20000) });
     if (!response.ok) throw new Error(`manifest answered ${response.status}`);
     mpdText = await response.text();
   } catch (error) {
@@ -507,9 +491,7 @@ async function muxDashSubtitleInner(s, filePath, onStage) {
   }
   lastSubtitle = { ...(lastSubtitle || {}), phase: 'reading fragments', segments: track.entries.length, template: track.mediaTemplate };
   // The extraction has a hard budget: a slow host must not hold the delivery.
-  const subHeaders = { 'user-agent': s.userAgent || 'Mozilla/5.0' };
-  if (s.referer) subHeaders.referer = s.referer;
-  const cues = await readWvttTrack(track, { onProgress: onStage, deadline: startedAt + 120000, headers: subHeaders });
+  const cues = await readWvttTrack(track, { onProgress: onStage, deadline: startedAt + 45000 });
   lastSubtitle = { ...(lastSubtitle || {}), phase: 'fragments read', cues: cues.length };
   if (!cues.length) return { path: filePath, muxSeconds: 0, cues: 0, skipped: 'the subtitle fragments held no text' };
 
@@ -519,30 +501,16 @@ async function muxDashSubtitleInner(s, filePath, onStage) {
   const language = LANGUAGE_3[(sub.lang || '').toLowerCase()] || sub.lang || 'und';
   lastSubtitle = { ...(lastSubtitle || {}), phase: 'muxing' };
   const muxStarted = Date.now();
-  // The subtitle is muxed in as its own track with stream copy: no
-  // re-encoding, so it is as fast as the file copy itself. It is marked
-  // default with its language and title, and the mux is only believed
-  // once ffprobe sees a subtitle stream in the output file.
-  const muxArgs = (maps) => [
+  const result = await runFfmpeg([
     '-y', '-i', filePath, '-i', vttPath,
-    ...maps,
+    '-map', '0:v', '-map', '0:a?', '-map', '1:0',
     '-c', 'copy', '-c:s', 'mov_text',
     '-metadata:s:s:0', `language=${language}`,
-    '-metadata:s:s:0', `title=${sub.label || language}`,
-    '-disposition:s:0', 'default',
-    '-movflags', '+faststart',
     muxedPath,
-  ];
-  let result = await runFfmpeg(muxArgs(['-map', '0:v', '-map', '0:a?', '-map', '1:0']));
-  let verified = result.ok ? await probeSubtitleStream(muxedPath) : '';
-  if (!verified) {
-    result = await runFfmpeg(muxArgs(['-map', '0', '-map', '1:0']));
-    verified = result.ok ? await probeSubtitleStream(muxedPath) : '';
-  }
+  ]);
   const muxSeconds = Math.round((Date.now() - muxStarted) / 1000);
-  if (!result.ok || !verified) return { path: filePath, muxSeconds, cues: cues.length, vttPath, skipped: `the mux did not produce a subtitle stream: ${String(result.stderr || result.error || result.code || '').split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 300)}` };
-  lastSubtitle = { ...(lastSubtitle || {}), phase: 'muxed and verified', stream: verified };
-  return { path: muxedPath, muxSeconds, cues: cues.length, vttPath, stream: verified, totalSeconds: Math.round((Date.now() - startedAt) / 1000) };
+  if (!result.ok) return { path: filePath, muxSeconds, cues: cues.length, skipped: 'the mux did not finish' };
+  return { path: muxedPath, muxSeconds, cues: cues.length, totalSeconds: Math.round((Date.now() - startedAt) / 1000) };
 }
 
 async function runTheDownload(s) {
@@ -616,8 +584,7 @@ async function runTheDownload(s) {
         // keep the size we had if the new file cannot be measured
       }
     }
-    s.subtitleResult = subtitle;
-    if (subtitle.skipped && s.selectedSubs !== null && s.selectedSubs !== undefined) {
+    if (subtitle.skipped && subtitle.cues === 0 && s.selectedSubs !== null && s.selectedSubs !== undefined) {
       s.lastDetail = `${s.lastDetail}\nsubtitle: ${subtitle.skipped}`.slice(-1600);
       lastDetails.set(String(s.chatId), s.lastDetail);
     }
@@ -704,7 +671,12 @@ async function handleCallback(query) {
   const chatId = query.message ? query.message.chat.id : null;
   if (chatId === null) return;
   const config = await botConfig();
-  if (config.owner_chat_id && String(chatId) !== String(config.owner_chat_id)) return;
+  // One owner, and only the stored one. With no owner stored this closes
+  // rather than opens: nothing is answered until the id is set.
+  if (!config.owner_chat_id || String(chatId) !== String(config.owner_chat_id)) {
+    noteStranger(chatId, message.text || '');
+    return;
+  }
   const data = query.data || '';
   if (data === 'err') {
     const detail = lastDetails.get(String(chatId));
@@ -778,12 +750,20 @@ async function startFromLine(chatId, line) {
   return showStep(fresh, true);
 }
 
+function noteStranger(chatId, what) {
+  strangers.count += 1;
+  strangers.last = [...strangers.last.slice(-4), { chatId: String(chatId), what: String(what).slice(0, 60), at: new Date().toISOString() }];
+}
+
 async function handleMessage(message) {
   const chatId = message.chat.id;
   const text = (message.text || '').trim();
   if (!text) return;
   const config = await botConfig();
-  if (config.owner_chat_id && String(chatId) !== String(config.owner_chat_id)) return;
+  if (!config.owner_chat_id || String(chatId) !== String(config.owner_chat_id)) {
+    noteStranger(chatId, `button ${query.data || ''}`);
+    return;
+  }
 
   // A step of the download flow takes the next message as its answer, and
   // that includes a value that looks like a URL: the Referer is usually one.
@@ -1241,9 +1221,6 @@ function buildCaption(s, fileSize, state, stageSeconds, startedAt, finishedAt, u
   const audio = state.audio || {};
   const parts = [`Video ${captionSize(video.done || fileSize)} (${stageSeconds.video || 0}s)`];
   if (audio.done) parts.push(`Audio ${captionSize(audio.done)} (${stageSeconds.audio || 0}s)`);
-  const subResult = s.subtitleResult;
-  if (subResult && subResult.stream) parts.push(`Subtitles ${subResult.cues} lines (${subResult.stream})`);
-  else if (subResult && subResult.skipped) parts.push('Subtitles failed');
   const lines = [
     `Downloaded: ${parts.join(' | ')}`,
     `Uploaded: ${captionSize(fileSize)} (${uploadSeconds}s)`,
@@ -1489,7 +1466,7 @@ const server = createServer((req, res) => {
           messageId: s.messageId || null,
         };
       }
-      return send(res, 200, { ok: true, sessions, lastUpload, progress: lastProgress, thumbAt: lastThumbAt, screen: lastScreen, subtitle: lastSubtitle });
+      return send(res, 200, { ok: true, sessions, lastUpload, progress: lastProgress, thumbAt: lastThumbAt, screen: lastScreen, subtitle: lastSubtitle, strangers });
     }
 
     if (url.pathname === '/tg/pending') {
@@ -1530,14 +1507,6 @@ const server = createServer((req, res) => {
       send(res, 200, { ok: true });
       try {
         const update = JSON.parse(body || '{}');
-        // Updates queued while the runner was off are delivered in a burst
-        // at startup: an old link or an old Download press must not start
-        // a download by itself. Only fresh updates are acted on.
-        const stamp = update.message?.date || update.callback_query?.message?.date || 0;
-        if (stamp && stamp < START_EPOCH - 120) {
-          console.log(`dropping stale telegram update from ${stamp} (runner started ${START_EPOCH})`);
-          return undefined;
-        }
         await handleTelegramUpdate(update);
       } catch (error) {
         console.error(`update failed: ${error.message}`);
