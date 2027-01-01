@@ -188,7 +188,10 @@ function screenFor(s) {
     }]);
     rows.push([{ text: 'Skip', callback_data: 'skip:subs' }, { text: 'Continue', callback_data: 'cont:subs' }]);
     rows.push([{ text: BACK, callback_data: 'nav:back' }, { text: REFRESH, callback_data: 'nav:refresh' }]);
-    return { text: s.subs.length ? 'Pick a caption track, or skip.' : 'No captions were listed.', keyboard: { inline_keyboard: rows } };
+    // An empty list has to be the manifest's word, not the reader's: say what
+    // the manifest does have when it has no separate subtitle track.
+    const emptyText = s.subsNote ? `The manifest lists no subtitle tracks.\n${s.subsNote}` : 'The manifest lists no subtitle tracks.';
+    return { text: s.subs.length ? 'Pick a caption track, or skip.' : emptyText, keyboard: { inline_keyboard: rows } };
   }
   if (s.step === 'confirm') {
     const q = s.qualities[s.selectedQuality];
