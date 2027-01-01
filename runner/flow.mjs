@@ -396,14 +396,21 @@ function parseMpd(text) {
     const body = match[2];
     let kind = (setAttrs.contentType || '').toLowerCase();
     const lang = setAttrs.lang || '';
-    // Some manifests leave contentType off; read the kind from the bodies.
+    // mimeType and codecs may sit on the AdaptationSet itself, on its
+    // representations, or both: read the set's own attributes together with
+    // the body, or a wvtt set declared only on the set looks like nothing.
+    const setMime = (setAttrs.mimeType || '').toLowerCase();
+    const setCodecs = (setAttrs.codecs || '').toLowerCase();
     if (!kind) {
-      if (/mimeType="audio|codecs="(mp4a|opus|ac-3|ec-3|vorbis)/i.test(body)) kind = 'audio';
-      else if (/mimeType="(text\/|application\/ttml|application\/mp4)[^"]*"[^>]*codecs="(stpp|wvtt)/i.test(body)
+      if (setMime.startsWith('audio/') || /mimeType="audio|codecs="(mp4a|opus|ac-3|ec-3|vorbis)/i.test(body)) kind = 'audio';
+      else if (/^(stpp|wvtt)/.test(setCodecs)
+        || setMime.startsWith('text/') || setMime === 'application/ttml+xml'
+        || /mimeType="(text\/|application\/ttml|application\/mp4)[^"]*"[^>]*codecs="(stpp|wvtt)/i.test(body)
         || /mimeType="text\//i.test(body)
+        || /codecs="(stpp|wvtt)/i.test(body)
         || /<Role[^>]*value="(subtitle|caption|forced-subtitle)"/i.test(body)
         || /<ContentComponent[^>]*contentType="text"/i.test(body)) kind = 'text';
-      else if (/height=|<Representation[^>]*width=/.test(body)) kind = 'video';
+      else if (setMime.startsWith('video/') || /height=|<Representation[^>]*width=/.test(body)) kind = 'video';
     }
     if (kind === 'video' || (!kind && /<Representation[^>]*height=/.test(body))) {
       for (const rep of body.matchAll(/<Representation\b([^>]*)\/?>/g)) {
@@ -412,7 +419,7 @@ function parseMpd(text) {
         const bandwidth = Number(a.bandwidth || 0);
         if (height) qualities.push({ label: `${height}p`, id: a.id || '', height, bandwidth });
       }
-    } else if (kind === 'audio' || /mimeType="audio/.test(body)) {
+    } else if (kind === 'audio' || setMime.startsWith('audio/') || /mimeType="audio/.test(body)) {
       // A Label names the track in words ("English", "Irish"); the language
       // code alone is not much use to a person picking one.
       const audioLabel = ((body.match(/<Label[^>]*>([^<]*)<\/Label>/i) || [])[1] || '').trim();
