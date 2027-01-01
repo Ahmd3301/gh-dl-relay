@@ -89,6 +89,12 @@ const lines = [];
 lines.push('Page check');
 lines.push('');
 lines.push(`URL asked for: ${url}`);
+try {
+  const encoded = new URL(url).href;
+  if (encoded !== url) lines.push(`URL as sent (encoded): ${encoded}`);
+} catch {
+  lines.push('URL as sent (encoded): the address could not be parsed');
+}
 lines.push(`Cookie sent: ${header ? 'yes' : 'no cookie was supplied'}`);
 
 if (error) {
