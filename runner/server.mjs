@@ -1309,11 +1309,13 @@ const server = createServer((req, res) => {
       if (!keyMatches(RELAY_KEY, req.headers['x-relay-key'])) {
         return send(res, 401, { ok: false, error: 'unauthorized' });
       }
-      const dir = String(url.searchParams.get('dir') || '');
-      if (!/^\/tmp\/dl-[0-9]+$/.test(dir)) {
+      const asked = String(url.searchParams.get('dir') || '');
+      if (asked && !/^\/tmp\/dl-[0-9]+$/.test(asked)) {
         return send(res, 400, { ok: false, error: 'dir must be a /tmp/dl-<timestamp> directory' });
       }
-      execFile('bash', ['-c', `f=$(ls -S ${dir}/*.mp4 2>/dev/null | head -1); [ -n "$f" ] || exit 3; echo "$f"; ffprobe -v error -show_entries stream=index,codec_type,codec_name:stream_tags=language,title -of json "$f"`], { timeout: 20000 }, (error, stdout) => {
+      // No dir given: look at the newest download directory on the runner.
+      const pick = asked || '$(ls -dt /tmp/dl-* 2>/dev/null | head -1)';
+      execFile('bash', ['-c', `d=${pick}; f=$(ls -S "$d"/*.mp4 2>/dev/null | head -1); [ -n "$f" ] || exit 3; echo "$f"; ffprobe -v error -show_entries stream=index,codec_type,codec_name:stream_tags=language,title -of json "$f"`], { timeout: 20000 }, (error, stdout) => {
         if (error) return send(res, 500, { ok: false, error: String(error.message).slice(0, 200) });
         const [file, ...rest] = String(stdout).split('\n');
         try {
