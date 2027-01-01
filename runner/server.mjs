@@ -1415,9 +1415,10 @@ const server = createServer((req, res) => {
       if (asked && !/^\/tmp\/dl-[0-9]+$/.test(asked)) {
         return send(res, 400, { ok: false, error: 'dir must be a /tmp/dl-<timestamp> directory' });
       }
-      // No dir given: look at the newest download directory on the runner.
-      const pick = asked || '$(ls -dt /tmp/dl-* 2>/dev/null | head -1)';
-      execFile('bash', ['-c', `d=${pick}; f=$(ls -S "$d"/*.mp4 2>/dev/null | head -1); [ -n "$f" ] || exit 3; echo "$f"; ffprobe -v error -show_entries stream=index,codec_type,codec_name:stream_tags=language,title -of json "$f"`], { timeout: 20000 }, (error, stdout) => {
+      const script = asked
+        ? `f=$(ls -S "${asked}"/*.mp4 2>/dev/null | head -1)`
+        : 'f=$(ls -t /tmp/dl-*/*.mp4 2>/dev/null | head -1)';
+      execFile('bash', ['-c', `${script}; [ -n "$f" ] || exit 3; echo "$f"; ffprobe -v error -show_entries stream=index,codec_type,codec_name:stream_tags=language,title -of json "$f"`], { timeout: 20000 }, (error, stdout) => {
         if (error) return send(res, 500, { ok: false, error: String(error.message).slice(0, 200) });
         const [file, ...rest] = String(stdout).split('\n');
         try {
