@@ -38,6 +38,19 @@ function cookieHeader(value) {
 }
 
 const header = cookieHeader(rawCookie);
+const proxyUrl = String(process.env.WEBSHARE_PROXY || '').trim();
+let proxyOption;
+if (proxyUrl) {
+  try {
+    const parsed = new URL(proxyUrl);
+    proxyOption = {
+      server: `${parsed.protocol}//${parsed.host}`,
+      ...(parsed.username ? { username: decodeURIComponent(parsed.username) } : {}),
+      ...(parsed.password ? { password: decodeURIComponent(parsed.password) } : {}),
+    };
+  } catch { proxyOption = undefined; }
+}
+lines.push(`Proxy: ${proxyOption ? 'yes, browser goes through it' : 'no proxy supplied'}`);
 const lines = ['Page check (browser)', ''];
 lines.push(`URL asked for: ${url}`);
 try {
@@ -61,6 +74,7 @@ try {
     locale: 'en-US',
     userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
     ...(header ? { extraHTTPHeaders: { cookie: header } } : {}),
+    ...(proxyOption ? { proxy: proxyOption } : {}),
   });
   const page = await context.newPage();
   page.on('response', (response) => {
