@@ -67,10 +67,24 @@ jobs:
             echo "chromium already cached"
           fi
 
+      - name: Test the Webshare proxy
+        if: ${{ secrets.WEBSHARE_PROXY != '' }}
+        env:
+          WEBSHARE_PROXY: ${{ secrets.WEBSHARE_PROXY }}
+        run: |
+          echo "::add-mask::${WEBSHARE_PROXY}"
+          echo "exit IP through proxy:"
+          curl -sS -m 30 --proxy "$WEBSHARE_PROXY" https://ipv4.webshare.io/ || echo "proxy test failed"
+          echo
+          echo "target through proxy:"
+          curl -Ls -m 30 --proxy "$WEBSHARE_PROXY" -A 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36' -o /tmp/proxy-page.html -w '%{http_code} %{url_effective} %{size_download}\n' "${{ inputs.url }}" || echo "target fetch failed"
+          grep -oiE '<title>[^<]*</title>' /tmp/proxy-page.html | head -1 || true
+
       - name: Open the page and report
         env:
           TARGET_URL: ${{ inputs.url }}
           SESSION_COOKIES: ${{ secrets.SESSION_COOKIES }}
+          WEBSHARE_PROXY: ${{ secrets.WEBSHARE_PROXY }}
           MODE: ${{ inputs.mode }}
           PLAYWRIGHT_BROWSERS_PATH: ${{ github.workspace }}/.browsers
           SHOT_PATH: ${{ github.workspace }}/page-check.png
