@@ -462,7 +462,7 @@ async function muxDashSubtitle(s, filePath, onStage) {
   const startedAt = Date.now();
   let mpdText = '';
   try {
-    const response = await fetch(s.url, { headers: { 'user-agent': s.userAgent || 'Mozilla/5.0' } });
+    const response = await fetch(s.url, { headers: { 'user-agent': s.userAgent || 'Mozilla/5.0' }, signal: AbortSignal.timeout(20000) });
     if (!response.ok) throw new Error(`manifest answered ${response.status}`);
     mpdText = await response.text();
   } catch (error) {
@@ -472,7 +472,8 @@ async function muxDashSubtitle(s, filePath, onStage) {
   if (!track || !track.entries.length) {
     return { path: filePath, muxSeconds: 0, cues: 0, skipped: 'the subtitle representation has no segment timeline' };
   }
-  const cues = await readWvttTrack(track, { onProgress: onStage });
+  // The extraction has a hard budget: a slow host must not hold the delivery.
+  const cues = await readWvttTrack(track, { onProgress: onStage, deadline: startedAt + 120000 });
   if (!cues.length) return { path: filePath, muxSeconds: 0, cues: 0, skipped: 'the subtitle fragments held no text' };
 
   const vttPath = `${filePath}.vtt`;
