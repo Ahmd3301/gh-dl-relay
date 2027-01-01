@@ -538,7 +538,7 @@ async function muxDashSubtitleInner(s, filePath, onStage) {
     '-y', '-i', filePath,
     '-vf', `subtitles=${escapeFilterPath(vttPath)}:fontsdir=${escapeFilterPath(fontsDir)}:force_style='${style}'`,
     '-map', '0:v', '-map', '0:a?',
-    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '23', '-threads', '0', '-pix_fmt', 'yuv420p',
     '-c:a', 'copy',
     '-movflags', '+faststart',
     muxedPath,
