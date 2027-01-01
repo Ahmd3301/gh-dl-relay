@@ -50,7 +50,6 @@ if (proxyUrl) {
     };
   } catch { proxyOption = undefined; }
 }
-lines.push(`Proxy: ${proxyOption ? 'yes, browser goes through it' : 'no proxy supplied'}`);
 const lines = ['Page check (browser)', ''];
 lines.push(`URL asked for: ${url}`);
 try {
@@ -60,6 +59,7 @@ try {
   lines.push('URL as sent (encoded): the address could not be parsed');
 }
 lines.push(`Cookie sent: ${header ? 'yes' : 'no cookie was supplied'}`);
+lines.push(`Proxy: ${proxyOption ? 'yes, browser goes through it' : 'no proxy supplied'}`);
 
 const started = Date.now();
 let status = null;
