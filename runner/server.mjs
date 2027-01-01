@@ -519,28 +519,36 @@ async function muxDashSubtitleInner(s, filePath, onStage) {
   const language = LANGUAGE_3[(sub.lang || '').toLowerCase()] || sub.lang || 'und';
   lastSubtitle = { ...(lastSubtitle || {}), phase: 'muxing' };
   const muxStarted = Date.now();
-  const muxArgs = (maps) => [
-    '-y', '-i', filePath, '-i', vttPath,
-    ...maps,
-    '-c', 'copy', '-c:s', 'mov_text',
-    '-metadata:s:s:0', `language=${language}`,
-    '-metadata:s:s:0', `title=${sub.label || language}`,
-    '-disposition:s:0', 'default',
+  // The subtitles are burned into the picture itself, not carried as a
+  // player option: the video is re-encoded with the text rendered on it,
+  // so it shows in every player including Telegram's. The Arabic font is
+  // vendored in the repo and decoded here, because a bare runner has no
+  // Arabic font and libass would draw boxes.
+  const fontsDir = '/tmp/dl-fonts';
+  try {
+    mkdirSync(fontsDir, { recursive: true });
+    const encoded = readFileSync(join(WORKDIR, 'tools', 'NotoSansArabic-Regular.ttf.b64'), 'utf8');
+    writeFileSync(join(fontsDir, 'NotoSansArabic-Regular.ttf'), Buffer.from(encoded, 'base64'));
+  } catch (error) {
+    lastSubtitle = { ...(lastSubtitle || {}), fontError: String(error.message || error) };
+  }
+  const escapeFilterPath = (value) => value.replace(/\\/g, '\\\\').replace(/:/g, '\\:').replace(/'/g, "\\'");
+  const style = 'FontName=Noto Sans Arabic,FontSize=20,PrimaryColour=&HFFFFFF,OutlineColour=&H000000,BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=24';
+  const burnArgs = [
+    '-y', '-i', filePath,
+    '-vf', `subtitles=${escapeFilterPath(vttPath)}:fontsdir=${escapeFilterPath(fontsDir)}:force_style='${style}'`,
+    '-map', '0:v', '-map', '0:a?',
+    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p',
+    '-c:a', 'copy',
     '-movflags', '+faststart',
     muxedPath,
   ];
-  let result = await runFfmpeg(muxArgs(['-map', '0:v', '-map', '0:a?', '-map', '1:0']));
-  // The mux is only believed once ffprobe sees a subtitle stream in the
-  // output file; otherwise retry mapping every stream of the source.
-  let verified = result.ok ? await probeSubtitleStream(muxedPath) : '';
-  if (!verified) {
-    result = await runFfmpeg(muxArgs(['-map', '0', '-map', '1:0']));
-    verified = result.ok ? await probeSubtitleStream(muxedPath) : '';
-  }
+  const result = await runFfmpeg(burnArgs);
   const muxSeconds = Math.round((Date.now() - muxStarted) / 1000);
-  if (!result.ok || !verified) return { path: filePath, muxSeconds, cues: cues.length, vttPath, skipped: `the mux did not produce a subtitle stream: ${String(result.stderr || result.error || result.code || '').split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 300)}` };
-  lastSubtitle = { ...(lastSubtitle || {}), phase: 'muxed and verified', stream: verified };
-  return { path: muxedPath, muxSeconds, cues: cues.length, vttPath, stream: verified, totalSeconds: Math.round((Date.now() - startedAt) / 1000) };
+  const verified = result.ok ? await probeSubtitleStream(muxedPath).catch(() => '') : '';
+  if (!result.ok) return { path: filePath, muxSeconds, cues: cues.length, vttPath, skipped: `burning the subtitles in did not finish: ${String(result.stderr || result.error || result.code || '').split('\n').filter(Boolean).slice(-2).join(' ').slice(0, 300)}` };
+  lastSubtitle = { ...(lastSubtitle || {}), phase: 'burned in', stream: 'burned' };
+  return { path: muxedPath, muxSeconds, cues: cues.length, vttPath, stream: 'burned into video', totalSeconds: Math.round((Date.now() - startedAt) / 1000) };
 }
 
 async function runTheDownload(s) {
