@@ -16,11 +16,6 @@ import { startSession, hasSession, session, screenFor, probe, runDownload, progr
 import { statSync, createReadStream, mkdirSync, readdirSync, existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { ensureMp4decrypt } from './mp4decrypt.mjs';
-
-// Decode the vendored mp4decrypt and put it on PATH before anything can
-// download, so N_m3u8DL-RE finds it under its plain Linux name.
-try { ensureMp4decrypt(); } catch (error) { console.error('mp4decrypt setup failed:', error.message); }
 
 const PORT = Number(process.env.PORT || 8080);
 const RELAY_KEY = process.env.RELAY_KEY || '';
@@ -1303,6 +1298,29 @@ const server = createServer((req, res) => {
           return send(res, 200, { ok: true, ...JSON.parse(stdout) });
         } catch {
           return send(res, 200, { ok: true, raw: String(stdout).slice(0, 1000) });
+        }
+      });
+      return undefined;
+    }
+
+    // What is inside the newest finished file of a download directory: used to
+    // confirm a muxed subtitle track really is in the delivered file.
+    if (url.pathname === '/probe') {
+      if (!keyMatches(RELAY_KEY, req.headers['x-relay-key'])) {
+        return send(res, 401, { ok: false, error: 'unauthorized' });
+      }
+      const dir = String(url.searchParams.get('dir') || '');
+      if (!/^\/tmp\/dl-[0-9]+$/.test(dir)) {
+        return send(res, 400, { ok: false, error: 'dir must be a /tmp/dl-<timestamp> directory' });
+      }
+      execFile('bash', ['-c', `f=$(ls -S ${dir}/*.mp4 2>/dev/null | head -1); [ -n "$f" ] || exit 3; echo "$f"; ffprobe -v error -show_entries stream=index,codec_type,codec_name:stream_tags=language,title -of json "$f"`], { timeout: 20000 }, (error, stdout) => {
+        if (error) return send(res, 500, { ok: false, error: String(error.message).slice(0, 200) });
+        const [file, ...rest] = String(stdout).split('\n');
+        try {
+          const data = JSON.parse(rest.join('\n'));
+          return send(res, 200, { ok: true, file, streams: data.streams || [] });
+        } catch {
+          return send(res, 200, { ok: true, file, raw: rest.join('\n').slice(0, 600) });
         }
       });
       return undefined;
