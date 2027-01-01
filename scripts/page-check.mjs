@@ -105,9 +105,20 @@ if (error) {
   const signedIn = IN_SIGNS.find(([pattern]) => pattern.test(body));
   const redirectedToLogin = LOGIN_PATH.test(new URL(finalUrl).pathname + new URL(finalUrl).search);
 
+  // A challenge page is not the page: it decides the verdict on its own.
+  const challenge = [
+    [/<title[^>]*>\s*just a moment\.\.\./i, 'title "Just a moment..."'],
+    [/challenge-platform|cf-chl|__cf_chl|cf_chl_opt/i, 'a Cloudflare challenge script'],
+    [/attention required! \| cloudflare/i, 'the Cloudflare block page'],
+    [/checking your browser/i, 'the "checking your browser" page'],
+  ].find(([pattern]) => pattern.test(body));
+
   let verdict;
   let evidence;
-  if (redirectedToLogin || (wall && !signedIn)) {
+  if (challenge) {
+    verdict = 'a Cloudflare challenge, so the real page never loaded';
+    evidence = challenge[1];
+  } else if (redirectedToLogin || (wall && !signedIn)) {
     verdict = 'looks like a login wall';
     evidence = redirectedToLogin ? `the page ended up at ${finalUrl}` : wall[1];
   } else if (signedIn) {
@@ -120,14 +131,6 @@ if (error) {
     verdict = 'unclear: no login wall and no log out link';
     evidence = 'nothing on the page said either way';
   }
-
-  // A challenge page is not the page: say so rather than calling it unclear.
-  const challenge = [
-    [/<title[^>]*>\s*just a moment\.\.\./i, 'title "Just a moment..."'],
-    [/challenge-platform|cf-chl|__cf_chl|cf_chl_opt/i, 'a Cloudflare challenge script'],
-    [/attention required! \| cloudflare/i, 'the Cloudflare block page'],
-    [/checking your browser/i, 'the "checking your browser" page'],
-  ].find(([pattern]) => pattern.test(body));
 
   lines.push(`HTTP status: ${response.status} ${response.statusText || ''}`.trim());
   lines.push(`Final URL: ${finalUrl}`);
