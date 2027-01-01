@@ -113,7 +113,7 @@ for HOOK_URL in "http://127.0.0.1:${CONTROL_PORT:-8080}/tg/update" "${RUNNER_URL
     LOCAL_HOOK="$(curl -sS --max-time 20 -X POST "http://127.0.0.1:${PORT}/bot${TOKEN}/setWebhook" \
       -d "url=${HOOK_URL}" \
       -d "secret_token=${WEBHOOK_SECRET}" \
-      -d 'allowed_updates=["message","callback_query"]' 2>/dev/null || true)"
+      -d 'allowed_updates=["message","callback_query"]' -d 'drop_pending_updates=true' 2>/dev/null || true)"
     LOCAL_WEBHOOK_DETAIL="$(printf '%s' "$LOCAL_HOOK" | head -c 300)"
     if printf '%s' "$LOCAL_HOOK" | grep -q '"ok":true'; then
       LOCAL_WEBHOOK="$HOOK_URL"
@@ -134,7 +134,7 @@ CLOUD_WEBHOOK="unchanged"
 if [ "$CLOUD_URL" != "${FRONT_URL}/tg/webhook" ] && [ -n "$WEBHOOK_SECRET" ]; then
   FIX="$(curl -sS --max-time 20 -X POST "https://api.telegram.org/bot${TOKEN}/setWebhook" \
     -d "url=${FRONT_URL}/tg/webhook" -d "secret_token=${WEBHOOK_SECRET}" \
-    -d 'allowed_updates=["message","callback_query"]' 2>/dev/null || true)"
+    -d 'allowed_updates=["message","callback_query"]' -d 'drop_pending_updates=true' 2>/dev/null || true)"
   printf '%s' "$FIX" | grep -q '"ok":true' && CLOUD_WEBHOOK="restored"
 fi
 echo "telegram: cloud webhook: ${CLOUD_WEBHOOK} (${CLOUD_URL:-none})"
