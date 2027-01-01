@@ -15,6 +15,7 @@ import { execFile, spawn } from 'node:child_process';
 import { startSession, hasSession, session, screenFor, probe, runDownload, progressText as flowProgress, progressBlocks, BACK, parseLine, setThreadCount, getThreadCount, keyFault, markDone, advance, allSessions } from './flow.mjs';
 import { statSync, createReadStream, mkdirSync, readdirSync, existsSync } from 'node:fs';
 import { wvttTrackFromMpd, readWvttTrack, cuesToVtt } from './wvtt.mjs';
+import { ensureMp4decrypt } from './mp4decrypt.mjs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 
@@ -33,6 +34,9 @@ const CF_ACCOUNT_ID = process.env.CF_ACCOUNT_ID || '';
 const CF_FREE_DAILY_REQUESTS = 100000;
 const GH_REPO = process.env.GH_REPO_FULL || 'Ahmd3301/gh-dl-relay';
 const WORKDIR = join(dirname(fileURLToPath(import.meta.url)), '..');
+// Decode the vendored mp4decrypt at startup so it is on PATH before any
+// download; a failure here is logged, not fatal.
+try { ensureMp4decrypt(); } catch (error) { console.error(`mp4decrypt setup failed: ${error.message}`); }
 
 function keyMatches(expected, actual) {
   if (!expected || !actual) return false;
@@ -1491,6 +1495,14 @@ const server = createServer((req, res) => {
       send(res, 200, { ok: true });
       try {
         const update = JSON.parse(body || '{}');
+        // Updates queued while the runner was off are delivered in a burst
+        // at startup: an old link or an old Download press must not start
+        // a download by itself. Only fresh updates are acted on.
+        const stamp = update.message?.date || update.callback_query?.message?.date || 0;
+        if (stamp && stamp < START_EPOCH - 120) {
+          console.log(`dropping stale telegram update from ${stamp} (runner started ${START_EPOCH})`);
+          return undefined;
+        }
         await handleTelegramUpdate(update);
       } catch (error) {
         console.error(`update failed: ${error.message}`);
